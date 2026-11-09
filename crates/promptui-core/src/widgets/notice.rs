@@ -31,10 +31,10 @@ impl NoticeLevel {
     /// Short prefix tag rendered before the message.
     pub fn label(&self) -> &'static str {
         match self {
-            NoticeLevel::Debug => "DBG",
-            NoticeLevel::Info => "INF",
-            NoticeLevel::Warn => "WRN",
-            NoticeLevel::Error => "ERR",
+            NoticeLevel::Debug => "DEBUG",
+            NoticeLevel::Info => "INFO",
+            NoticeLevel::Warn => "WARN",
+            NoticeLevel::Error => "ERROR",
         }
     }
 }
@@ -330,10 +330,10 @@ mod tests {
 
     #[test]
     fn level_labels() {
-        assert_eq!(NoticeLevel::Debug.label(), "DBG");
-        assert_eq!(NoticeLevel::Info.label(), "INF");
-        assert_eq!(NoticeLevel::Warn.label(), "WRN");
-        assert_eq!(NoticeLevel::Error.label(), "ERR");
+        assert_eq!(NoticeLevel::Debug.label(), "DEBUG");
+        assert_eq!(NoticeLevel::Info.label(), "INFO");
+        assert_eq!(NoticeLevel::Warn.label(), "WARN");
+        assert_eq!(NoticeLevel::Error.label(), "ERROR");
     }
 
     #[test]

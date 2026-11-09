@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "examples"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sshine/promptui"
@@ -16,7 +16,7 @@ unwrap_used = "deny"
 
 [workspace.dependencies]
 # Internal crates
-promptui-core = { version = "0.1.0", path = "crates/promptui-core" }
+promptui-core = { version = "0.1.1", path = "crates/promptui-core" }
 
 # TUI
 ratatui = "0.29"
