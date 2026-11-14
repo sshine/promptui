@@ -6,7 +6,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use futures::StreamExt;
-use rand::Rng;
+use rand::RngExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Style;

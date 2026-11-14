@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "examples"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sshine/promptui"
@@ -16,11 +16,11 @@ unwrap_used = "deny"
 
 [workspace.dependencies]
 # Internal crates
-promptui-core = { version = "0.1.1", path = "crates/promptui-core" }
+promptui-core = { version = "0.1.2", path = "crates/promptui-core" }
 
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 
 # Error handling
 thiserror = "2"
@@ -36,7 +36,7 @@ futures = "0.3"
 unicode-width = "0.2"
 
 # Misc
-rand = "0.9"
+rand = "0.10"
 
 # Dev dependencies
 insta = { version = "1", features = ["yaml"] }
