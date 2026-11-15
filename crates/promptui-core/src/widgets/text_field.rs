@@ -4,10 +4,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthChar;
 
-use crate::input::Input;
+use crate::input::{ClickKind, Input, MouseButton, MouseEvent};
+use crate::selection::{self, Extmark, ExtmarkId, ExtmarkKind, ExtmarkSet, Position, Selection};
 use crate::theme::Theme;
 use crate::widgets::scrollbar::Scrollbar;
-use crate::widgets::word_wrap::{count_wrapped_lines, wrap_lines};
 
 // Re-export for backwards compatibility.
 pub use crate::widgets::padding::Padding;
@@ -23,6 +23,9 @@ const SCROLLBAR_WIDTH: u16 = 1;
 
 /// Reserve 1 column for the cursor so wrapping treats the cursor like a character.
 const CURSOR_RESERVE: u16 = 1;
+
+/// Default number of columns between tab stops.
+const DEFAULT_TAB_WIDTH: u16 = 4;
 
 /// Result of processing an input event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,17 +44,20 @@ pub enum TextFieldAction {
 /// Return `Some(style)` to override the default text style for that character,
 /// or `None` to use the default. The returned style is patched onto the base
 /// text style, so you only need to set the attributes you want to change
-/// (e.g. just foreground color).
+/// (e.g. just foreground color). Extmark styles are patched after this callback
+/// and selection/cursor modifiers after that.
 pub type StyleFn = Box<dyn Fn(usize, usize, char) -> Option<Style>>;
 
 /// A word-wrapping text input widget with dynamic height.
 ///
-/// Owns its state (text content, cursor position) and renders by reference.
-/// Inspired by ratatui-textarea but with built-in word wrapping, theme support,
-/// and Enter/Shift+Enter distinction.
+/// Owns its state (text content, cursor position, selection, extmarks) and
+/// renders by reference. Inspired by ratatui-textarea but with built-in word
+/// wrapping, theme support, and Enter/Shift+Enter distinction.
 pub struct TextField {
     lines: Vec<String>,
     cursor: (usize, usize), // (logical_row, char_offset)
+    /// Fixed end of the current selection, if any.
+    selection_anchor: Option<(usize, usize)>,
     theme: Theme,
     padding: Padding,
     border_color: Color,
@@ -63,6 +69,12 @@ pub struct TextField {
     style_fn: Option<StyleFn>,
     /// When true, collapses to min_height regardless of content.
     summary_mode: bool,
+    /// Maximum number of characters in the buffer, including newlines.
+    max_length: Option<usize>,
+    /// Number of columns between tab stops.
+    tab_width: u16,
+    /// Ranges that move with edits.
+    extmarks: ExtmarkSet,
 }
 
 impl TextField {
@@ -70,6 +82,7 @@ impl TextField {
         Self {
             lines: vec![String::new()],
             cursor: (0, 0),
+            selection_anchor: None,
             border_color: theme.primary,
             theme,
             padding: Padding::default(),
@@ -80,6 +93,9 @@ impl TextField {
             last_content_width: 0,
             style_fn: None,
             summary_mode: false,
+            max_length: None,
+            tab_width: DEFAULT_TAB_WIDTH,
+            extmarks: ExtmarkSet::new(),
         }
     }
 
@@ -115,17 +131,252 @@ impl TextField {
         self.style_fn = Some(Box::new(f));
     }
 
+    /// Limits the buffer to `max` characters, including newlines.
+    ///
+    /// Inserting text replaces the current selection first and is then truncated
+    /// when it would exceed the limit.
+    pub fn set_max_length(&mut self, max: usize) {
+        self.max_length = Some(max);
+    }
+
+    /// Removes the maximum length limit.
+    pub fn clear_max_length(&mut self) {
+        self.max_length = None;
+    }
+
+    /// The current maximum length, if any.
+    pub fn max_length(&self) -> Option<usize> {
+        self.max_length
+    }
+
+    /// Sets the number of columns between tab stops (minimum 1).
+    pub fn set_tab_width(&mut self, width: u16) {
+        self.tab_width = width.max(1);
+    }
+
+    /// The number of columns between tab stops.
+    pub fn tab_width(&self) -> u16 {
+        self.tab_width
+    }
+
     /// Returns the text content, joining logical lines with newlines.
     pub fn content(&self) -> String {
         self.lines.join("\n")
     }
 
-    /// Clears the text field and resets the cursor.
+    /// Clears the text field, selection, and extmarks, and resets the cursor.
     pub fn clear(&mut self) {
         self.lines = vec![String::new()];
         self.cursor = (0, 0);
+        self.selection_anchor = None;
         self.scroll_offset = 0;
+        self.extmarks.clear();
     }
+
+    // --- Selection API ---
+
+    /// The cursor position.
+    pub fn cursor(&self) -> Position {
+        self.cursor.into()
+    }
+
+    /// Moves the cursor and clears any selection.
+    pub fn set_cursor(&mut self, pos: Position) {
+        let pos = self.clamp_position(pos);
+        self.cursor = pos.into();
+        self.selection_anchor = None;
+    }
+
+    /// The active selection, or `None` when the selection is collapsed.
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection_anchor
+            .map(|anchor| Selection::new(anchor.into(), self.cursor.into()))
+            .filter(|selection| !selection.is_empty())
+    }
+
+    /// Whether a non-empty selection is active.
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    /// Sets the selection and moves the cursor to its active end.
+    ///
+    /// A collapsed selection clears the selection.
+    pub fn set_selection(&mut self, selection: Selection) {
+        let anchor = self.clamp_position(selection.anchor());
+        let cursor = self.clamp_position(selection.cursor());
+        self.cursor = cursor.into();
+        if anchor == cursor {
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some(anchor.into());
+        }
+    }
+
+    /// Clears the selection without moving the cursor.
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// Collapses the selection to its start (in buffer order) or to its end.
+    ///
+    /// Does nothing when there is no selection, leaving the cursor unchanged.
+    pub fn collapse_selection(&mut self, to_end: bool) {
+        if let Some(selection) = self.selection() {
+            let (start, end) = selection.normalized();
+            self.cursor = if to_end { end } else { start }.into();
+        }
+        self.selection_anchor = None;
+    }
+
+    /// Selects the entire buffer.
+    pub fn select_all(&mut self) {
+        let end = self.end_position();
+        self.set_selection(Selection::new(Position::new(0, 0), end));
+    }
+
+    /// The currently selected text, or `None` when nothing is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection()
+            .map(|selection| selection.text(&self.lines))
+    }
+
+    /// Deletes the current selection. Returns whether anything was deleted.
+    pub fn delete_selection(&mut self) -> bool {
+        match self.selection() {
+            Some(selection) => {
+                let (start, end) = selection.normalized();
+                self.replace_range(start, end, "")
+            }
+            None => false,
+        }
+    }
+
+    // --- Extmark API ---
+
+    /// Adds an extmark spanning `start..end`.
+    pub fn add_extmark(&mut self, start: Position, end: Position, kind: ExtmarkKind) -> ExtmarkId {
+        let start = self.clamp_position(start);
+        let end = self.clamp_position(end);
+        self.extmarks.add(start, end, kind)
+    }
+
+    /// Adds an extmark with an optional style patched over the text style.
+    pub fn add_extmark_with_style(
+        &mut self,
+        start: Position,
+        end: Position,
+        kind: ExtmarkKind,
+        style: Option<Style>,
+    ) -> ExtmarkId {
+        let start = self.clamp_position(start);
+        let end = self.clamp_position(end);
+        self.extmarks.add_with_style(start, end, kind, style)
+    }
+
+    /// Adds an atomic extmark spanning `start..end`.
+    pub fn add_atomic_extmark(&mut self, start: Position, end: Position) -> ExtmarkId {
+        self.add_extmark(start, end, ExtmarkKind::Atomic)
+    }
+
+    /// Removes an extmark by ID.
+    pub fn remove_extmark(&mut self, id: ExtmarkId) -> bool {
+        self.extmarks.remove(id)
+    }
+
+    /// Removes all extmarks.
+    pub fn clear_extmarks(&mut self) {
+        self.extmarks.clear();
+    }
+
+    /// Looks up an extmark by ID.
+    pub fn extmark(&self, id: ExtmarkId) -> Option<&Extmark> {
+        self.extmarks.get(id)
+    }
+
+    /// The full extmark set, for advanced queries.
+    pub fn extmarks(&self) -> &ExtmarkSet {
+        &self.extmarks
+    }
+
+    // --- Display-cell conversion ---
+
+    /// The caret notation for a control character, e.g. `^L` for form feed.
+    ///
+    /// Returns `None` for non-ASCII control characters. Tabs use tab stops
+    /// during rendering rather than caret notation, but are still representable
+    /// by this function as `^I`.
+    pub fn control_notation(ch: char) -> Option<String> {
+        if ch.is_ascii_control() {
+            let code = ch as u8;
+            if code == 0x7f {
+                Some("^?".to_string())
+            } else {
+                Some(format!("^{}", char::from(code + 0x40)))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The display width of `ch` when it starts at `cell_column`.
+    ///
+    /// Tabs advance to the next tab stop. ASCII control characters are shown
+    /// using two-cell caret notation. Other characters use their Unicode width.
+    pub fn char_display_width(&self, ch: char, cell_column: usize) -> usize {
+        if ch == '\t' {
+            let tab = usize::from(self.tab_width.max(1));
+            tab - (cell_column % tab)
+        } else if let Some(notation) = Self::control_notation(ch) {
+            notation.chars().map(|c| c.width().unwrap_or(0)).sum()
+        } else {
+            ch.width().unwrap_or(0)
+        }
+    }
+
+    /// Converts a character index within `text` to a display-cell offset.
+    pub fn char_to_cell(&self, text: &str, char_index: usize) -> usize {
+        let mut cell = 0;
+        for ch in text.chars().take(char_index) {
+            cell += self.char_display_width(ch, cell);
+        }
+        cell
+    }
+
+    /// Converts a display-cell offset within `text` to a character index.
+    ///
+    /// A cell inside a wide character or tab maps to the character's index
+    /// (that is, the cursor is placed before the character).
+    pub fn cell_to_char(&self, text: &str, cell_offset: usize) -> usize {
+        let mut cell = 0;
+        for (index, ch) in text.chars().enumerate() {
+            if cell >= cell_offset {
+                return index;
+            }
+            let width = self.char_display_width(ch, cell);
+            if cell.saturating_add(width) > cell_offset {
+                return index;
+            }
+            cell += width;
+        }
+        text.chars().count()
+    }
+
+    /// Converts a character index on logical line `row` to a display-cell offset.
+    pub fn line_char_to_cell(&self, row: usize, char_index: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| self.char_to_cell(line, char_index))
+    }
+
+    /// Converts a display-cell offset on logical line `row` to a character index.
+    pub fn line_cell_to_char(&self, row: usize, cell_offset: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| self.cell_to_char(line, cell_offset))
+    }
+
+    // --- Geometry ---
 
     /// Total horizontal overhead: border + padding left + padding right + scrollbar.
     fn h_overhead(&self) -> u16 {
@@ -168,9 +419,58 @@ impl TextField {
     fn total_visual_lines(&self, wrap_width: u16) -> u16 {
         let mut total: u16 = 0;
         for line in &self.lines {
-            total = total.saturating_add(count_wrapped_lines(line, wrap_width));
+            total = total.saturating_add(self.count_line_visual_lines(line, wrap_width));
         }
         total
+    }
+
+    fn count_line_visual_lines(&self, text: &str, width: u16) -> u16 {
+        self.wrap_line_ranges(text, width).len() as u16
+    }
+
+    /// Word-wraps `text`, accounting for tabs and control-character notation.
+    ///
+    /// Mirrors `count_wrapped_lines`/`wrap_lines`, but uses display widths
+    /// instead of raw character widths. Returns byte-offset ranges.
+    fn wrap_line_ranges(&self, text: &str, width: u16) -> Vec<(usize, usize)> {
+        if width == 0 || text.is_empty() {
+            return vec![(0, text.len())];
+        }
+        let width = usize::from(width);
+        let mut result = Vec::new();
+        let mut line_start: usize = 0;
+        let mut col: usize = 0;
+        let mut last_break_byte: Option<usize> = None;
+        let mut last_break_col: Option<usize> = None;
+
+        for (byte_idx, ch) in text.char_indices() {
+            let ch_width = self.char_display_width(ch, col);
+
+            if col + ch_width > width && col > 0 {
+                if let Some(brk_byte) = last_break_byte {
+                    let brk_col = last_break_col.unwrap_or(0);
+                    result.push((line_start, brk_byte));
+                    line_start = brk_byte;
+                    col -= brk_col;
+                    last_break_byte = None;
+                    last_break_col = None;
+                } else {
+                    result.push((line_start, byte_idx));
+                    line_start = byte_idx;
+                    col = 0;
+                }
+            }
+
+            col += self.char_display_width(ch, col);
+
+            if ch.is_whitespace() {
+                last_break_byte = Some(byte_idx + ch.len_utf8());
+                last_break_col = Some(col);
+            }
+        }
+
+        result.push((line_start, text.len()));
+        result
     }
 
     /// Returns (visual_line_index, display_column) for the current cursor.
@@ -181,25 +481,21 @@ impl TextField {
         let mut visual_row: u16 = 0;
         for (i, line) in self.lines.iter().enumerate() {
             if i == self.cursor.0 {
-                let ranges = wrap_lines(line, wrap_width);
+                let ranges = self.wrap_line_ranges(line, wrap_width);
                 let mut chars_counted: usize = 0;
                 for (range_idx, &(start, end)) in ranges.iter().enumerate() {
                     let seg_chars = line[start..end].chars().count();
                     let is_last = range_idx == ranges.len() - 1;
                     if self.cursor.1 < chars_counted + seg_chars || is_last {
                         let col_in_seg = self.cursor.1.saturating_sub(chars_counted);
-                        let display_col: u16 = line[start..]
-                            .chars()
-                            .take(col_in_seg)
-                            .map(|c| c.width().unwrap_or(0) as u16)
-                            .sum();
+                        let display_col = self.char_to_cell(&line[start..end], col_in_seg) as u16;
                         return (visual_row + range_idx as u16, display_col);
                     }
                     chars_counted += seg_chars;
                 }
                 return (visual_row, 0);
             }
-            visual_row += count_wrapped_lines(line, wrap_width);
+            visual_row += self.count_line_visual_lines(line, wrap_width);
         }
         (visual_row, 0)
     }
@@ -218,19 +514,19 @@ impl TextField {
     ) -> (usize, usize) {
         let mut visual_line: u16 = 0;
         for (line_idx, line) in self.lines.iter().enumerate() {
-            let ranges = wrap_lines(line, wrap_width);
+            let ranges = self.wrap_line_ranges(line, wrap_width);
             for &(start, end) in &ranges {
                 if visual_line == target_visual {
                     let segment = &line[start..end];
                     let chars_before_segment = line[..start].chars().count();
-                    let mut col: u16 = 0;
+                    let mut col: usize = 0;
                     let mut char_count: usize = 0;
                     for ch in segment.chars() {
-                        let w = ch.width().unwrap_or(0) as u16;
-                        if col + w > target_display_col {
+                        let width = self.char_display_width(ch, col);
+                        if col + width > usize::from(target_display_col) {
                             break;
                         }
-                        col += w;
+                        col += width;
                         char_count += 1;
                     }
                     return (line_idx, chars_before_segment + char_count);
@@ -277,7 +573,7 @@ impl TextField {
 
         // Find the display column
         let current_line = self.lines.get(self.cursor.0).map_or("", |s| s.as_str());
-        let ranges = wrap_lines(current_line, wrap_w);
+        let ranges = self.wrap_line_ranges(current_line, wrap_w);
 
         let mut chars_counted: usize = 0;
         for (range_idx, &(start, end)) in ranges.iter().enumerate() {
@@ -286,11 +582,7 @@ impl TextField {
 
             if self.cursor.1 < chars_counted + segment_chars || range_idx == ranges.len() - 1 {
                 let col_in_segment = self.cursor.1.saturating_sub(chars_counted);
-                let display_col: u16 = segment
-                    .chars()
-                    .take(col_in_segment)
-                    .map(|c| c.width().unwrap_or(0) as u16)
-                    .sum();
+                let display_col = self.char_to_cell(segment, col_in_segment) as u16;
 
                 let x = area.x + BORDER_WIDTH + self.padding.left + display_col;
                 let y = area.y + self.padding.top + visual_in_viewport;
@@ -309,12 +601,89 @@ impl TextField {
         Some((x, y))
     }
 
+    /// Maps terminal coordinates to a buffer position.
+    ///
+    /// Returns `None` when the event is outside the text area.
+    pub fn position_from_screen(&self, area: Rect, column: u16, row: u16) -> Option<Position> {
+        let text_x = area.x + BORDER_WIDTH + self.padding.left;
+        let text_y = area.y + self.padding.top;
+        let visible_rows = area.height.saturating_sub(self.padding.vertical());
+        if visible_rows == 0 || row < text_y || row >= text_y + visible_rows || column < text_x {
+            return None;
+        }
+
+        let content_width = area.width.saturating_sub(self.h_overhead());
+        let wrap_w = content_width.saturating_sub(CURSOR_RESERVE);
+        if wrap_w == 0 {
+            return None;
+        }
+
+        let target_visual = self
+            .scroll_offset
+            .saturating_add(row.saturating_sub(text_y));
+        let target_cell = usize::from(column.saturating_sub(text_x));
+
+        let mut visual_line: u16 = 0;
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            let ranges = self.wrap_line_ranges(line, wrap_w);
+            for &(start, end) in &ranges {
+                if visual_line == target_visual {
+                    let chars_before_segment = line[..start].chars().count();
+                    let char_in_segment = self.cell_to_char(&line[start..end], target_cell);
+                    return Some(Position::new(
+                        line_idx,
+                        chars_before_segment + char_in_segment,
+                    ));
+                }
+                visual_line += 1;
+            }
+        }
+        None
+    }
+
+    /// Handles a mouse event within `area`.
+    ///
+    /// A single click moves the cursor and clears the selection. A double click
+    /// selects the word (or run of same-class characters) under the pointer. A
+    /// triple click selects the logical line. Returns whether the event was
+    /// handled.
+    pub fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> bool {
+        if event.button != MouseButton::Left {
+            return false;
+        }
+        let Some(pos) = self.position_from_screen(area, event.column, event.row) else {
+            return false;
+        };
+        let pos = self.clamp_position(pos);
+
+        match event.kind {
+            ClickKind::Single => {
+                self.set_cursor(self.snap_out_of_atomic(pos));
+            }
+            ClickKind::Double => {
+                let (start, end) = self.word_range_at(pos);
+                self.set_selection(Selection::new(start, end));
+            }
+            ClickKind::Triple => {
+                let line_len = self.line_char_len(pos.row);
+                self.set_selection(Selection::new(
+                    Position::new(pos.row, 0),
+                    Position::new(pos.row, line_len),
+                ));
+            }
+        }
+        true
+    }
+
     /// Process an input event. Returns what action resulted.
     pub fn input(&mut self, input: Input) -> TextFieldAction {
         match input {
             Input::Char(c) => {
-                self.insert_char(c);
-                TextFieldAction::Edited
+                if self.insert_char(c) {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
             }
             Input::Enter => {
                 let content = self.content();
@@ -325,8 +694,11 @@ impl TextField {
                 TextFieldAction::Submit(content)
             }
             Input::Newline => {
-                self.insert_newline();
-                TextFieldAction::Edited
+                if self.insert_newline() {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
             }
 
             Input::Backspace => {
@@ -350,6 +722,20 @@ impl TextField {
                     TextFieldAction::Ignored
                 }
             }
+            Input::DeleteToLineStart => {
+                if self.delete_to_line_start() {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
+            }
+            Input::DeleteToLineEnd => {
+                if self.delete_to_line_end() {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
+            }
             Input::ClearAll => {
                 if self.lines.len() == 1 && self.lines[0].is_empty() {
                     return TextFieldAction::Ignored;
@@ -359,27 +745,55 @@ impl TextField {
             }
 
             Input::Left => {
-                self.move_left();
+                self.move_horizontal(false, false);
                 TextFieldAction::Edited
             }
             Input::Right => {
-                self.move_right();
+                self.move_horizontal(true, false);
                 TextFieldAction::Edited
             }
             Input::Up => {
-                self.move_up();
+                self.move_vertical(true, false);
                 TextFieldAction::Edited
             }
             Input::Down => {
-                self.move_down();
+                self.move_vertical(false, false);
                 TextFieldAction::Edited
             }
-            Input::Home => {
-                self.cursor.1 = 0;
+            Input::SelectLeft => {
+                self.move_horizontal(false, true);
                 TextFieldAction::Edited
             }
-            Input::End => {
-                self.cursor.1 = self.current_line_char_len();
+            Input::SelectRight => {
+                self.move_horizontal(true, true);
+                TextFieldAction::Edited
+            }
+            Input::SelectUp => {
+                self.move_vertical(true, true);
+                TextFieldAction::Edited
+            }
+            Input::SelectDown => {
+                self.move_vertical(false, true);
+                TextFieldAction::Edited
+            }
+            Input::Home | Input::LineStart => {
+                self.move_home(false);
+                TextFieldAction::Edited
+            }
+            Input::End | Input::LineEnd => {
+                self.move_end(false);
+                TextFieldAction::Edited
+            }
+            Input::SelectHome => {
+                self.move_home(true);
+                TextFieldAction::Edited
+            }
+            Input::SelectEnd => {
+                self.move_end(true);
+                TextFieldAction::Edited
+            }
+            Input::SelectAll => {
+                self.select_all();
                 TextFieldAction::Edited
             }
             Input::WordForward => {
@@ -397,137 +811,250 @@ impl TextField {
 
     // --- Text insertion ---
 
-    fn insert_char(&mut self, c: char) {
-        let (row, col) = self.cursor;
-        if let Some(line) = self.lines.get_mut(row) {
-            let byte_idx = char_to_byte_index(line, col);
-            line.insert(byte_idx, c);
-            self.cursor.1 += 1;
-        }
+    /// Inserts text at the cursor, replacing any active selection.
+    ///
+    /// This is the paste entry point. The inserted text is truncated when it
+    /// would exceed the configured maximum length.
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        self.insert_text(text)
     }
 
-    fn insert_newline(&mut self) {
-        let (row, col) = self.cursor;
-        if let Some(line) = self.lines.get_mut(row) {
-            let byte_idx = char_to_byte_index(line, col);
-            let remainder = line[byte_idx..].to_string();
-            line.truncate(byte_idx);
-            self.lines.insert(row + 1, remainder);
-            self.cursor = (row + 1, 0);
+    fn insert_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
         }
+
+        let selection = self.selection();
+        let (start, end) = selection.map_or_else(
+            || {
+                let cursor = self.snap_out_of_atomic(self.cursor());
+                (cursor, cursor)
+            },
+            |selection| selection.normalized(),
+        );
+
+        let mut text = text.to_string();
+        if let Some(max) = self.max_length {
+            let selected = selection::char_count(&self.lines, start, end);
+            let total = self.content().chars().count();
+            let remaining = max.saturating_sub(total.saturating_sub(selected));
+            if text.chars().count() > remaining {
+                text = text.chars().take(remaining).collect();
+            }
+        }
+
+        if text.is_empty() && start == end {
+            return false;
+        }
+        self.replace_range(start, end, &text)
+    }
+
+    fn insert_char(&mut self, c: char) -> bool {
+        self.insert_text(&c.to_string())
+    }
+
+    fn insert_newline(&mut self) -> bool {
+        self.insert_text("\n")
+    }
+
+    /// Replaces `start..end` with `text`, updating extmarks and the cursor.
+    fn replace_range(&mut self, start: Position, end: Position, text: &str) -> bool {
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let (start, end) = if start == end {
+            (start, end)
+        } else {
+            self.extmarks.expand_to_atomics(start, end)
+        };
+        let start = self.clamp_position(start);
+        let end = self.clamp_position(end);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+
+        if start == end && text.is_empty() {
+            return false;
+        }
+
+        self.extmarks.apply_delete(start, end);
+        let cursor = selection::replace_range(&mut self.lines, start, end, text);
+        self.extmarks.apply_insert(start, cursor);
+        self.cursor = cursor.into();
+        self.selection_anchor = None;
+        true
     }
 
     // --- Character deletion ---
 
     fn delete_backward(&mut self) -> bool {
-        let (row, col) = self.cursor;
-        if col > 0 {
-            if let Some(line) = self.lines.get_mut(row) {
-                let byte_idx = char_to_byte_index(line, col);
-                let prev_byte_idx = char_to_byte_index(line, col - 1);
-                line.drain(prev_byte_idx..byte_idx);
-                self.cursor.1 -= 1;
-                return true;
-            }
-        } else if row > 0 {
-            let current = self.lines.remove(row);
-            if let Some(prev) = self.lines.get_mut(row - 1) {
-                let prev_len = prev.chars().count();
-                prev.push_str(&current);
-                self.cursor = (row - 1, prev_len);
-                return true;
-            }
+        if self.delete_selection() {
+            return true;
         }
-        false
+        let current = self.cursor();
+        let previous = self.previous_position(current);
+        if previous == current {
+            return false;
+        }
+        self.replace_range(previous, current, "")
     }
 
     fn delete_forward(&mut self) -> bool {
-        let (row, col) = self.cursor;
-        let line_len = self.current_line_char_len();
-        if col < line_len {
-            if let Some(line) = self.lines.get_mut(row) {
-                let byte_idx = char_to_byte_index(line, col);
-                let next_byte_idx = char_to_byte_index(line, col + 1);
-                line.drain(byte_idx..next_byte_idx);
-                return true;
-            }
-        } else if row + 1 < self.lines.len() {
-            let next = self.lines.remove(row + 1);
-            if let Some(current) = self.lines.get_mut(row) {
-                current.push_str(&next);
-                return true;
-            }
+        if self.delete_selection() {
+            return true;
         }
-        false
+        let current = self.cursor();
+        let next = self.next_position(current);
+        if next == current {
+            return false;
+        }
+        self.replace_range(current, next, "")
     }
 
     // --- Word deletion ---
 
     fn delete_word_backward(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         let (row, col) = self.cursor;
         if col == 0 {
             return self.delete_backward();
         }
-        if let Some(line) = self.lines.get_mut(row) {
+        if let Some(line) = self.lines.get(row) {
             let new_col = find_word_start_backward(line, col);
-            let start_byte = char_to_byte_index(line, new_col);
-            let end_byte = char_to_byte_index(line, col);
-            line.drain(start_byte..end_byte);
-            self.cursor.1 = new_col;
-            return true;
+            let start = Position::new(row, new_col);
+            return self.replace_range(start, Position::new(row, col), "");
         }
         false
     }
 
+    fn delete_to_line_start(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let (row, col) = self.cursor;
+        if col == 0 {
+            return self.delete_backward();
+        }
+        self.replace_range(Position::new(row, 0), Position::new(row, col), "")
+    }
+
+    fn delete_to_line_end(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let (row, col) = self.cursor;
+        let line_len = self.line_char_len(row);
+        if col < line_len {
+            self.replace_range(Position::new(row, col), Position::new(row, line_len), "")
+        } else if row + 1 < self.lines.len() {
+            self.replace_range(Position::new(row, col), Position::new(row + 1, 0), "")
+        } else {
+            false
+        }
+    }
+
     // --- Cursor movement ---
 
-    fn move_left(&mut self) {
-        let (row, col) = self.cursor;
-        if col > 0 {
-            self.cursor.1 -= 1;
-        } else if row > 0 {
-            self.cursor.0 -= 1;
-            self.cursor.1 = self.lines.get(row - 1).map_or(0, |l| l.chars().count());
+    fn move_horizontal(&mut self, forward: bool, extend: bool) {
+        if !extend {
+            if let Some(selection) = self.selection() {
+                let (start, end) = selection.normalized();
+                self.cursor = if forward { end } else { start }.into();
+                self.selection_anchor = None;
+                return;
+            }
+            self.selection_anchor = None;
+        } else if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor);
+        }
+
+        let current = self.cursor();
+        let target = if forward {
+            self.atomic_jump_right(current)
+                .unwrap_or_else(|| self.next_position(current))
+        } else {
+            self.atomic_jump_left(current)
+                .unwrap_or_else(|| self.previous_position(current))
+        };
+        self.cursor = target.into();
+        if self.selection_anchor == Some(self.cursor) {
+            self.selection_anchor = None;
         }
     }
 
-    fn move_right(&mut self) {
-        let (row, col) = self.cursor;
-        let line_len = self.current_line_char_len();
-        if col < line_len {
-            self.cursor.1 += 1;
-        } else if row + 1 < self.lines.len() {
-            self.cursor.0 += 1;
-            self.cursor.1 = 0;
+    fn move_vertical(&mut self, up: bool, extend: bool) {
+        if !extend {
+            if let Some(selection) = self.selection() {
+                let (start, end) = selection.normalized();
+                self.cursor = if up { start } else { end }.into();
+                self.selection_anchor = None;
+                return;
+            }
+            self.selection_anchor = None;
+        } else if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor);
         }
-    }
 
-    fn move_up(&mut self) {
         let wrap_w = self.wrap_width();
         if wrap_w == 0 {
             return;
         }
         let (vis_line, display_col) = self.cursor_visual_position(wrap_w);
-        if vis_line > 0 {
-            self.cursor = self.visual_to_cursor(vis_line - 1, display_col, wrap_w);
+        if up {
+            if vis_line > 0 {
+                self.cursor = self.visual_to_cursor(vis_line - 1, display_col, wrap_w);
+            }
+        } else {
+            let total = self.total_visual_lines(wrap_w);
+            if vis_line + 1 < total {
+                self.cursor = self.visual_to_cursor(vis_line + 1, display_col, wrap_w);
+            }
+        }
+        let snapped = self.snap_out_of_atomic(self.cursor.into());
+        self.cursor = snapped.into();
+        if self.selection_anchor == Some(self.cursor) {
+            self.selection_anchor = None;
         }
     }
 
-    fn move_down(&mut self) {
-        let wrap_w = self.wrap_width();
-        if wrap_w == 0 {
-            return;
+    fn move_home(&mut self, extend: bool) {
+        self.begin_navigation(extend);
+        self.cursor.1 = 0;
+        self.finish_navigation();
+    }
+
+    fn move_end(&mut self, extend: bool) {
+        self.begin_navigation(extend);
+        self.cursor.1 = self.line_char_len(self.cursor.0);
+        self.finish_navigation();
+    }
+
+    fn begin_navigation(&mut self, extend: bool) {
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
+            }
+        } else {
+            self.selection_anchor = None;
         }
-        let (vis_line, display_col) = self.cursor_visual_position(wrap_w);
-        let total = self.total_visual_lines(wrap_w);
-        if vis_line + 1 < total {
-            self.cursor = self.visual_to_cursor(vis_line + 1, display_col, wrap_w);
+    }
+
+    fn finish_navigation(&mut self) {
+        if self.selection_anchor == Some(self.cursor) {
+            self.selection_anchor = None;
         }
     }
 
     fn move_word_forward(&mut self) {
+        self.selection_anchor = None;
         let (row, col) = self.cursor;
-        let line_len = self.current_line_char_len();
+        let line_len = self.line_char_len(row);
         if col >= line_len {
             if row + 1 < self.lines.len() {
                 self.cursor.0 += 1;
@@ -541,14 +1068,12 @@ impl TextField {
     }
 
     fn move_word_backward(&mut self) {
+        self.selection_anchor = None;
         let (row, col) = self.cursor;
         if col == 0 {
             if row > 0 {
                 self.cursor.0 -= 1;
-                self.cursor.1 = self
-                    .lines
-                    .get(self.cursor.0)
-                    .map_or(0, |l| l.chars().count());
+                self.cursor.1 = self.line_char_len(self.cursor.0);
             }
             return;
         }
@@ -557,10 +1082,108 @@ impl TextField {
         }
     }
 
-    fn current_line_char_len(&self) -> usize {
-        self.lines
-            .get(self.cursor.0)
-            .map_or(0, |l| l.chars().count())
+    // --- Position helpers ---
+
+    fn clamp_position(&self, pos: Position) -> Position {
+        selection::clamp_position(&self.lines, pos)
+    }
+
+    fn line_char_len(&self, row: usize) -> usize {
+        self.lines.get(row).map_or(0, |line| line.chars().count())
+    }
+
+    fn end_position(&self) -> Position {
+        let row = self.lines.len().saturating_sub(1);
+        Position::new(row, self.line_char_len(row))
+    }
+
+    fn previous_position(&self, pos: Position) -> Position {
+        if pos.col > 0 {
+            Position::new(pos.row, pos.col - 1)
+        } else if pos.row > 0 {
+            Position::new(pos.row - 1, self.line_char_len(pos.row - 1))
+        } else {
+            pos
+        }
+    }
+
+    fn next_position(&self, pos: Position) -> Position {
+        let len = self.line_char_len(pos.row);
+        if pos.col < len {
+            Position::new(pos.row, pos.col + 1)
+        } else if pos.row + 1 < self.lines.len() {
+            Position::new(pos.row + 1, 0)
+        } else {
+            pos
+        }
+    }
+
+    /// If `pos` is strictly inside an atomic span, snap to the nearer boundary.
+    fn snap_out_of_atomic(&self, pos: Position) -> Position {
+        let pos = self.clamp_position(pos);
+        if let Some(mark) = self.extmarks.atomic_span_at(pos) {
+            let start = mark.start();
+            let end = mark.end();
+            if pos == start {
+                return start;
+            }
+            let left = pos.col.saturating_sub(start.col);
+            let right = end.col.saturating_sub(pos.col);
+            return if left <= right { start } else { end };
+        }
+        pos
+    }
+
+    /// Target when moving right from `pos`, jumping over atomic spans.
+    fn atomic_jump_right(&self, pos: Position) -> Option<Position> {
+        if let Some(mark) = self
+            .extmarks
+            .atomic_span_starting_at(pos)
+            .or_else(|| self.extmarks.atomic_span_at(pos))
+        {
+            return Some(mark.end());
+        }
+        let next = self.next_position(pos);
+        self.extmarks.atomic_span_at(next).map(Extmark::end)
+    }
+
+    /// Target when moving left from `pos`, jumping over atomic spans.
+    fn atomic_jump_left(&self, pos: Position) -> Option<Position> {
+        if let Some(mark) = self
+            .extmarks
+            .atomic_span_ending_at(pos)
+            .or_else(|| self.extmarks.atomic_span_at(pos))
+        {
+            return Some(mark.start());
+        }
+        let previous = self.previous_position(pos);
+        self.extmarks.atomic_span_at(previous).map(Extmark::start)
+    }
+
+    /// Character range of the word under `pos`, or a collapsed range.
+    ///
+    /// Characters in the same class (word, whitespace, or punctuation) are
+    /// grouped. A click at or past the end of a line selects the final run.
+    fn word_range_at(&self, pos: Position) -> (Position, Position) {
+        let Some(line) = self.lines.get(pos.row) else {
+            return (pos, pos);
+        };
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            return (pos, pos);
+        }
+        let index = pos.col.min(chars.len().saturating_sub(1));
+        let class = char_class(chars[index]);
+
+        let mut start = index;
+        while start > 0 && char_class(chars[start - 1]) == class {
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && char_class(chars[end]) == class {
+            end += 1;
+        }
+        (Position::new(pos.row, start), Position::new(pos.row, end))
     }
 }
 
@@ -601,17 +1224,22 @@ impl Widget for &TextField {
         let text_x = area.x + BORDER_WIDTH + self.padding.left;
         let text_y = area.y + self.padding.top;
         let visible_rows = area.height.saturating_sub(self.padding.vertical());
+        let right_edge = area.x
+            + area
+                .width
+                .saturating_sub(self.padding.right + SCROLLBAR_WIDTH);
 
         // Render wrapped text with scroll offset
         let text_style = self.theme.input_style();
         let cursor_style = text_style.add_modifier(Modifier::REVERSED);
+        let selection = self.selection().map(|selection| selection.normalized());
 
         let total_visual = self.total_visual_lines(wrap_w);
 
         let mut visual_line: u16 = 0; // absolute visual line index across all content
 
         for (line_idx, line) in self.lines.iter().enumerate() {
-            let ranges = wrap_lines(line, wrap_w);
+            let ranges = self.wrap_line_ranges(line, wrap_w);
             let num_ranges = ranges.len();
 
             let mut chars_counted: usize = 0;
@@ -627,39 +1255,55 @@ impl Widget for &TextField {
 
                     for (char_idx_in_seg, ch) in segment.chars().enumerate() {
                         let absolute_char_idx = chars_counted + char_idx_in_seg;
-                        let ch_width = ch.width().unwrap_or(0) as u16;
+                        let cell_column = usize::from(x.saturating_sub(text_x));
+                        let ch_width = self.char_display_width(ch, cell_column) as u16;
 
-                        if x + ch_width
-                            > area.x
-                                + area
-                                    .width
-                                    .saturating_sub(self.padding.right + SCROLLBAR_WIDTH)
-                        {
+                        if x.saturating_add(ch_width) > right_edge {
                             break;
                         }
 
-                        let is_cursor = self.focused
-                            && line_idx == self.cursor.0
-                            && absolute_char_idx == self.cursor.1;
+                        let pos = Position::new(line_idx, absolute_char_idx);
+                        let is_cursor =
+                            self.focused && (line_idx, absolute_char_idx) == self.cursor;
+                        let is_selected = selection
+                            .is_some_and(|(sel_start, sel_end)| sel_start <= pos && pos < sel_end);
 
-                        let base = match &self.style_fn {
+                        let mut base = match &self.style_fn {
                             Some(f) => match f(line_idx, absolute_char_idx, ch) {
                                 Some(s) => text_style.patch(s),
                                 None => text_style,
                             },
                             None => text_style,
                         };
-                        let style = if is_cursor {
+                        if let Some(extmark_style) = self.extmarks.style_at(pos) {
+                            base = base.patch(extmark_style);
+                        }
+                        let style = if is_cursor || is_selected {
                             base.add_modifier(Modifier::REVERSED)
                         } else {
                             base
                         };
 
-                        if let Some(cell) = buf.cell_mut((x, y)) {
+                        if ch == '\t' {
+                            for offset in 0..ch_width {
+                                if let Some(cell) = buf.cell_mut((x + offset, y)) {
+                                    cell.set_char(' ');
+                                    cell.set_style(style);
+                                }
+                            }
+                        } else if let Some(notation) = TextField::control_notation(ch) {
+                            for (offset, notation_char) in notation.chars().enumerate() {
+                                let offset = offset as u16;
+                                if let Some(cell) = buf.cell_mut((x + offset, y)) {
+                                    cell.set_char(notation_char);
+                                    cell.set_style(style);
+                                }
+                            }
+                        } else if let Some(cell) = buf.cell_mut((x, y)) {
                             cell.set_char(ch);
                             cell.set_style(style);
                         }
-                        x += ch_width;
+                        x = x.saturating_add(ch_width);
                     }
 
                     // Draw cursor at end of segment only for the LAST segment of
@@ -671,10 +1315,7 @@ impl Widget for &TextField {
                         && line_idx == self.cursor.0
                         && self.cursor.1 == chars_counted + segment_char_count
                         && is_last_segment
-                        && x < area.x
-                            + area
-                                .width
-                                .saturating_sub(self.padding.right + SCROLLBAR_WIDTH);
+                        && x < right_edge;
 
                     if is_cursor_at_end && let Some(cell) = buf.cell_mut((x, y)) {
                         cell.set_char(' ');
@@ -730,16 +1371,27 @@ fn find_word_end_forward(line: &str, col: usize) -> usize {
     i
 }
 
-/// Convert a char offset to a byte index within a string.
-fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Whitespace,
+    Punctuation,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else {
+        CharClass::Punctuation
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::word_wrap::count_wrapped_lines;
 
     fn tf_with(text: &str) -> TextField {
         let mut tf = TextField::new(Theme::default());
@@ -760,6 +1412,10 @@ mod tests {
         tf.set_padding(Padding::uniform(0));
         tf.required_height(widget_width);
         tf
+    }
+
+    fn pos(row: usize, col: usize) -> Position {
+        Position::new(row, col)
     }
 
     #[test]
@@ -922,7 +1578,7 @@ mod tests {
         assert_eq!(tf.required_height(7), 3);
         let wrap_w = tf.wrap_width();
         assert_eq!(wrap_w, 4);
-        let lines = crate::widgets::word_wrap::count_wrapped_lines("abcde", wrap_w);
+        let lines = count_wrapped_lines("abcde", wrap_w);
         assert_eq!(lines, 2);
     }
 
@@ -999,5 +1655,587 @@ mod tests {
             "cursor should appear exactly once, got {}",
             reversed_count
         );
+    }
+
+    // ====================================================================
+    // Selection tests
+    // ====================================================================
+
+    #[test]
+    fn shift_left_extends_selection_backward() {
+        let mut tf = tf_with("hello");
+        tf.set_cursor(pos(0, 2));
+        tf.input(Input::SelectLeft);
+        let selection = tf.selection();
+        assert!(selection.is_some());
+        if let Some(selection) = selection {
+            assert_eq!(selection.anchor(), pos(0, 2));
+            assert_eq!(selection.cursor(), pos(0, 1));
+            assert_eq!(
+                selection.direction(),
+                crate::selection::SelectionDirection::Backward
+            );
+        }
+        assert_eq!(tf.selected_text().as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn shift_right_extends_selection_forward() {
+        let mut tf = tf_with("hello");
+        tf.set_cursor(pos(0, 1));
+        tf.input(Input::SelectRight);
+        tf.input(Input::SelectRight);
+        assert_eq!(tf.selected_text().as_deref(), Some("el"));
+        assert_eq!(tf.cursor(), pos(0, 3));
+    }
+
+    #[test]
+    fn shift_home_and_end_select_to_line_bounds() {
+        let mut tf = tf_with("hello\nworld");
+        tf.set_cursor(pos(0, 3));
+        tf.input(Input::SelectHome);
+        assert_eq!(tf.selected_text().as_deref(), Some("hel"));
+        tf.clear_selection();
+        tf.set_cursor(pos(1, 2));
+        tf.input(Input::SelectEnd);
+        assert_eq!(tf.selected_text().as_deref(), Some("rld"));
+    }
+
+    #[test]
+    fn shift_up_and_down_extend_visually() {
+        let mut tf = tf_with_width("aaa\nbbb", 20);
+        tf.set_cursor(pos(1, 2));
+        tf.input(Input::SelectUp);
+        let selection = tf.selection();
+        assert!(selection.is_some());
+        if let Some(selection) = selection {
+            assert_eq!(selection.anchor(), pos(1, 2));
+            assert_eq!(selection.cursor(), pos(0, 2));
+        }
+        assert_eq!(tf.selected_text().as_deref(), Some("a\nbb"));
+    }
+
+    #[test]
+    fn shift_movement_back_to_anchor_clears_selection() {
+        let mut tf = tf_with("abc");
+        tf.set_cursor(pos(0, 1));
+        tf.input(Input::SelectRight);
+        assert!(tf.has_selection());
+        tf.input(Input::SelectLeft);
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn select_all_selects_entire_buffer() {
+        let mut tf = tf_with("ab\ncd");
+        tf.input(Input::SelectAll);
+        assert_eq!(tf.selected_text().as_deref(), Some("ab\ncd"));
+        assert_eq!(tf.cursor(), pos(1, 2));
+    }
+
+    #[test]
+    fn typing_replaces_selection() {
+        let mut tf = tf_with("hello");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        tf.input(Input::Char('X'));
+        assert_eq!(tf.content(), "hXo");
+        assert_eq!(tf.cursor(), pos(0, 2));
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn backspace_deletes_selection_before_character() {
+        let mut tf = tf_with("hello");
+        tf.set_selection(Selection::new(pos(0, 4), pos(0, 1)));
+        tf.input(Input::Backspace);
+        assert_eq!(tf.content(), "ho");
+        assert_eq!(tf.cursor(), pos(0, 1));
+    }
+
+    #[test]
+    fn delete_deletes_selection_across_lines() {
+        let mut tf = tf_with("ab\ncd\nef");
+        tf.set_selection(Selection::new(pos(0, 1), pos(2, 1)));
+        tf.input(Input::Delete);
+        assert_eq!(tf.content(), "af");
+        assert_eq!(tf.cursor(), pos(0, 1));
+    }
+
+    #[test]
+    fn arrow_collapses_selection_without_moving() {
+        let mut tf = tf_with("hello");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        tf.input(Input::Left);
+        assert_eq!(tf.cursor(), pos(0, 1));
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn set_selection_clamps_positions() {
+        let mut tf = tf_with("abc\ndef");
+        tf.set_selection(Selection::new(pos(0, 1), pos(99, 99)));
+        assert_eq!(tf.cursor(), pos(1, 3));
+        assert_eq!(tf.selected_text().as_deref(), Some("bc\ndef"));
+
+        tf.set_selection(Selection::new(pos(0, 99), pos(0, 0)));
+        assert_eq!(tf.selected_text().as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn collapsed_set_selection_clears_selection() {
+        let mut tf = tf_with("abc");
+        tf.set_selection(Selection::collapsed(pos(0, 2)));
+        assert!(!tf.has_selection());
+        assert_eq!(tf.cursor(), pos(0, 2));
+    }
+
+    #[test]
+    fn clear_selection_keeps_cursor() {
+        let mut tf = tf_with("abc");
+        tf.set_selection(Selection::new(pos(0, 0), pos(0, 2)));
+        tf.clear_selection();
+        assert_eq!(tf.cursor(), pos(0, 2));
+        assert_eq!(tf.selected_text(), None);
+    }
+
+    #[test]
+    fn collapse_selection_moves_cursor_to_boundary() {
+        let mut tf = tf_with("hello");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        tf.collapse_selection(false);
+        assert_eq!(tf.cursor(), pos(0, 1));
+        assert!(!tf.has_selection());
+
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        tf.collapse_selection(true);
+        assert_eq!(tf.cursor(), pos(0, 4));
+        assert!(!tf.has_selection());
+    }
+
+    // ====================================================================
+    // Extmark tests
+    // ====================================================================
+
+    #[test]
+    fn extmark_moves_with_insertions() {
+        let mut tf = tf_with("hello");
+        let id = tf.add_extmark(pos(0, 2), pos(0, 4), ExtmarkKind::Span);
+        tf.set_cursor(pos(0, 1));
+        tf.input(Input::Char('X'));
+        let mark = tf.extmark(id);
+        assert!(mark.is_some());
+        if let Some(mark) = mark {
+            assert_eq!(mark.start(), pos(0, 3));
+            assert_eq!(mark.end(), pos(0, 5));
+        }
+        tf.input(Input::Backspace);
+        let mark = tf.extmark(id);
+        assert!(mark.is_some());
+        if let Some(mark) = mark {
+            assert_eq!(mark.start(), pos(0, 2));
+            assert_eq!(mark.end(), pos(0, 4));
+        }
+    }
+
+    #[test]
+    fn atomic_extmark_is_deleted_whole_by_backspace() {
+        let mut tf = tf_with("abcdef");
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        tf.set_cursor(pos(0, 4));
+        tf.input(Input::Backspace);
+        assert_eq!(tf.content(), "abef");
+        assert_eq!(tf.cursor(), pos(0, 2));
+        assert!(tf.extmarks().is_empty());
+    }
+
+    #[test]
+    fn atomic_extmark_is_deleted_whole_by_delete() {
+        let mut tf = tf_with("abcdef");
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        tf.set_cursor(pos(0, 2));
+        tf.input(Input::Delete);
+        assert_eq!(tf.content(), "abef");
+        assert_eq!(tf.cursor(), pos(0, 2));
+    }
+
+    #[test]
+    fn atomic_extmark_deleted_when_typing_over_it() {
+        let mut tf = tf_with("abcdef");
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        tf.set_selection(Selection::new(pos(0, 2), pos(0, 4)));
+        tf.input(Input::Char('X'));
+        assert_eq!(tf.content(), "abXef");
+    }
+
+    #[test]
+    fn cursor_navigation_jumps_over_atomic_span() {
+        let mut tf = tf_with("abcdef");
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        tf.set_cursor(pos(0, 2));
+        tf.input(Input::Right);
+        assert_eq!(tf.cursor(), pos(0, 4));
+        tf.input(Input::Left);
+        assert_eq!(tf.cursor(), pos(0, 2));
+    }
+
+    #[test]
+    fn shift_navigation_jumps_over_atomic_span() {
+        let mut tf = tf_with("abcdef");
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        tf.set_cursor(pos(0, 2));
+        tf.input(Input::SelectRight);
+        assert_eq!(tf.cursor(), pos(0, 4));
+        assert_eq!(tf.selected_text().as_deref(), Some("cd"));
+    }
+
+    #[test]
+    fn remove_and_clear_extmarks() {
+        let mut tf = tf_with("abc");
+        let id = tf.add_extmark(pos(0, 0), pos(0, 1), ExtmarkKind::Span);
+        assert!(tf.extmark(id).is_some());
+        assert!(tf.remove_extmark(id));
+        assert!(tf.extmark(id).is_none());
+        tf.add_extmark(pos(0, 0), pos(0, 1), ExtmarkKind::Span);
+        tf.clear_extmarks();
+        assert!(tf.extmarks().is_empty());
+    }
+
+    #[test]
+    fn clear_resets_extmarks() {
+        let mut tf = tf_with("abc");
+        tf.add_extmark(pos(0, 0), pos(0, 1), ExtmarkKind::Span);
+        tf.clear();
+        assert!(tf.extmarks().is_empty());
+    }
+
+    #[test]
+    fn extmark_style_is_applied_during_render() {
+        let mut tf = tf_with("abc");
+        tf.set_padding(Padding::uniform(0));
+        tf.required_height(20);
+        tf.add_extmark_with_style(
+            pos(0, 0),
+            pos(0, 2),
+            ExtmarkKind::Span,
+            Some(Style::default().fg(Color::Red)),
+        );
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        (&tf).render(area, &mut buf);
+        let cell = buf.cell((1, 0));
+        assert!(cell.is_some());
+        if let Some(cell) = cell {
+            assert_eq!(cell.style().fg, Some(Color::Red));
+        }
+    }
+
+    // ====================================================================
+    // Mouse tests
+    // ====================================================================
+
+    #[test]
+    fn single_click_moves_cursor() {
+        let mut tf = tf_with_width("hello", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        assert!(tf.handle_mouse(MouseEvent::new(1 + 3, 0), area));
+        assert_eq!(tf.cursor(), pos(0, 3));
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn single_click_clears_existing_selection() {
+        let mut tf = tf_with_width("hello", 20);
+        tf.select_all();
+        let area = Rect::new(0, 0, 20, 3);
+        assert!(tf.handle_mouse(MouseEvent::new(1, 0), area));
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn double_click_selects_word() {
+        let mut tf = tf_with_width("hello world", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        let event = MouseEvent::new(1 + 7, 0).with_kind(ClickKind::Double);
+        assert!(tf.handle_mouse(event, area));
+        assert_eq!(tf.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn double_click_selects_punctuation_run() {
+        let mut tf = tf_with_width("hi!!!there", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        let event = MouseEvent::new(1 + 3, 0).with_kind(ClickKind::Double);
+        assert!(tf.handle_mouse(event, area));
+        assert_eq!(tf.selected_text().as_deref(), Some("!!!"));
+    }
+
+    #[test]
+    fn triple_click_selects_line() {
+        let mut tf = tf_with_width("hello world\nsecond", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        let event = MouseEvent::new(1 + 4, 0).with_kind(ClickKind::Triple);
+        assert!(tf.handle_mouse(event, area));
+        assert_eq!(tf.selected_text().as_deref(), Some("hello world"));
+        assert_eq!(tf.cursor(), pos(0, 11));
+    }
+
+    #[test]
+    fn click_maps_second_logical_line() {
+        let mut tf = tf_with_width("ab\ncd", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        assert!(tf.handle_mouse(MouseEvent::new(1 + 1, 1), area));
+        assert_eq!(tf.cursor(), pos(1, 1));
+    }
+
+    #[test]
+    fn click_inside_atomic_span_snaps_to_boundary() {
+        let mut tf = tf_with_width("abcdef", 20);
+        tf.add_atomic_extmark(pos(0, 2), pos(0, 4));
+        let area = Rect::new(0, 0, 20, 3);
+        assert!(tf.handle_mouse(MouseEvent::new(1 + 3, 0), area));
+        assert!(tf.cursor() == pos(0, 2) || tf.cursor() == pos(0, 4));
+        assert!(!tf.has_selection());
+    }
+
+    #[test]
+    fn right_click_is_ignored() {
+        let mut tf = tf_with_width("hello", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        let event = MouseEvent::new(1, 0).with_button(MouseButton::Right);
+        assert!(!tf.handle_mouse(event, area));
+    }
+
+    #[test]
+    fn click_outside_text_area_is_ignored() {
+        let mut tf = tf_with_width("hello", 20);
+        let area = Rect::new(0, 0, 20, 3);
+        assert!(!tf.handle_mouse(MouseEvent::new(0, 0), area));
+        assert!(!tf.handle_mouse(MouseEvent::new(5, 10), area));
+    }
+
+    // ====================================================================
+    // Display-cell conversion tests
+    // ====================================================================
+
+    #[test]
+    fn ascii_char_and_cell_offsets_match() {
+        let tf = TextField::new(Theme::default());
+        assert_eq!(tf.char_to_cell("abc", 0), 0);
+        assert_eq!(tf.char_to_cell("abc", 2), 2);
+        assert_eq!(tf.cell_to_char("abc", 2), 2);
+        assert_eq!(tf.cell_to_char("abc", 99), 3);
+    }
+
+    #[test]
+    fn wide_char_cell_offsets() {
+        let tf = TextField::new(Theme::default());
+        assert_eq!(tf.char_to_cell("a日b", 2), 3);
+        assert_eq!(tf.cell_to_char("a日b", 1), 1);
+        assert_eq!(tf.cell_to_char("a日b", 2), 1);
+        assert_eq!(tf.cell_to_char("a日b", 3), 2);
+    }
+
+    #[test]
+    fn tab_cell_offsets_respect_tab_stops() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_tab_width(4);
+        assert_eq!(tf.char_to_cell("\tx", 1), 4);
+        assert_eq!(tf.char_to_cell("ab\tx", 3), 4);
+        assert_eq!(tf.cell_to_char("\tx", 3), 0);
+        assert_eq!(tf.cell_to_char("\tx", 4), 1);
+
+        tf.set_tab_width(8);
+        assert_eq!(tf.char_to_cell("ab\tx", 3), 8);
+    }
+
+    #[test]
+    fn tab_width_has_minimum_one() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_tab_width(0);
+        assert_eq!(tf.tab_width(), 1);
+    }
+
+    #[test]
+    fn line_conversion_helpers() {
+        let tf = tf_with("a\tb");
+        assert_eq!(tf.line_char_to_cell(0, 2), 4);
+        assert_eq!(tf.line_cell_to_char(0, 4), 2);
+        assert_eq!(tf.line_char_to_cell(9, 0), 0);
+    }
+
+    #[test]
+    fn control_notation_is_two_cells() {
+        let tf = TextField::new(Theme::default());
+        assert_eq!(TextField::control_notation('\u{0c}').as_deref(), Some("^L"));
+        assert_eq!(TextField::control_notation('\u{7f}').as_deref(), Some("^?"));
+        assert_eq!(TextField::control_notation('a'), None);
+        assert_eq!(tf.char_display_width('\u{0c}', 0), 2);
+        assert_eq!(tf.char_to_cell("a\u{0c}b", 2), 3);
+        assert_eq!(tf.char_to_cell("a\u{0c}b", 3), 4);
+    }
+
+    #[test]
+    fn control_char_renders_with_caret_notation() {
+        let mut tf = tf_with("a\u{0c}b");
+        tf.set_padding(Padding::uniform(0));
+        tf.required_height(20);
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        (&tf).render(area, &mut buf);
+        let caret = buf.cell((2, 0));
+        let letter = buf.cell((3, 0));
+        assert!(caret.is_some());
+        assert!(letter.is_some());
+        if let Some(caret) = caret {
+            assert_eq!(caret.symbol(), "^");
+        }
+        if let Some(letter) = letter {
+            assert_eq!(letter.symbol(), "L");
+        }
+    }
+
+    #[test]
+    fn tab_renders_as_spaces_up_to_tab_stop() {
+        let mut tf = tf_with("\tx");
+        tf.set_padding(Padding::uniform(0));
+        tf.set_tab_width(4);
+        tf.required_height(20);
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        (&tf).render(area, &mut buf);
+        let x_cell = buf.cell((1 + 4, 0));
+        assert!(x_cell.is_some());
+        if let Some(x_cell) = x_cell {
+            assert_eq!(x_cell.symbol(), "x");
+        }
+    }
+
+    // ====================================================================
+    // Line deletion tests
+    // ====================================================================
+
+    #[test]
+    fn delete_to_line_start_deletes_prefix() {
+        let mut tf = tf_with("hello world");
+        tf.set_cursor(pos(0, 6));
+        tf.input(Input::DeleteToLineStart);
+        assert_eq!(tf.content(), "world");
+        assert_eq!(tf.cursor(), pos(0, 0));
+    }
+
+    #[test]
+    fn delete_to_line_start_at_start_joins_previous_line() {
+        let mut tf = tf_with("ab\ncd");
+        tf.set_cursor(pos(1, 0));
+        tf.input(Input::DeleteToLineStart);
+        assert_eq!(tf.content(), "abcd");
+        assert_eq!(tf.cursor(), pos(0, 2));
+    }
+
+    #[test]
+    fn delete_to_line_end_deletes_suffix() {
+        let mut tf = tf_with("hello world");
+        tf.set_cursor(pos(0, 5));
+        tf.input(Input::DeleteToLineEnd);
+        assert_eq!(tf.content(), "hello");
+        assert_eq!(tf.cursor(), pos(0, 5));
+    }
+
+    #[test]
+    fn delete_to_line_end_at_end_joins_next_line() {
+        let mut tf = tf_with("ab\ncd");
+        tf.set_cursor(pos(0, 2));
+        tf.input(Input::DeleteToLineEnd);
+        assert_eq!(tf.content(), "abcd");
+        assert_eq!(tf.cursor(), pos(0, 2));
+    }
+
+    #[test]
+    fn delete_to_line_start_with_selection_deletes_selection_only() {
+        let mut tf = tf_with("hello world");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        tf.input(Input::DeleteToLineStart);
+        assert_eq!(tf.content(), "ho world");
+        assert_eq!(tf.cursor(), pos(0, 1));
+    }
+
+    // ====================================================================
+    // Max length tests
+    // ====================================================================
+
+    #[test]
+    fn max_length_rejects_extra_typing() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_max_length(3);
+        tf.input(Input::Char('a'));
+        tf.input(Input::Char('b'));
+        tf.input(Input::Char('c'));
+        assert_eq!(tf.input(Input::Char('d')), TextFieldAction::Ignored);
+        assert_eq!(tf.content(), "abc");
+    }
+
+    #[test]
+    fn max_length_insert_replaces_selection() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_max_length(3);
+        tf.insert_str("abc");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 2)));
+        tf.input(Input::Char('X'));
+        assert_eq!(tf.content(), "aXc");
+        assert_eq!(tf.content().chars().count(), 3);
+    }
+
+    #[test]
+    fn max_length_truncates_paste_after_replacing_selection() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_max_length(3);
+        tf.insert_str("abc");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 2)));
+        assert!(tf.insert_str("XY"));
+        assert_eq!(tf.content(), "aXc");
+    }
+
+    #[test]
+    fn max_length_accepts_paste_when_selection_makes_room() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_max_length(5);
+        tf.insert_str("hello");
+        tf.set_selection(Selection::new(pos(0, 1), pos(0, 4)));
+        assert!(tf.insert_str("XY"));
+        assert_eq!(tf.content(), "hXYo");
+    }
+
+    #[test]
+    fn clear_max_length_allows_more_input() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_max_length(1);
+        tf.input(Input::Char('a'));
+        assert_eq!(tf.input(Input::Char('b')), TextFieldAction::Ignored);
+        tf.clear_max_length();
+        assert_eq!(tf.input(Input::Char('b')), TextFieldAction::Edited);
+        assert_eq!(tf.content(), "ab");
+    }
+
+    // ====================================================================
+    // Selection rendering tests
+    // ====================================================================
+
+    #[test]
+    fn selection_is_rendered_reversed() {
+        let mut tf = tf_with("abc");
+        tf.set_padding(Padding::uniform(0));
+        tf.required_height(20);
+        tf.set_selection(Selection::new(pos(0, 0), pos(0, 2)));
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        (&tf).render(area, &mut buf);
+        let cell = buf.cell((1, 0));
+        assert!(cell.is_some());
+        if let Some(cell) = cell {
+            assert!(
+                cell.style().add_modifier.contains(Modifier::REVERSED),
+                "selected cell should be reversed"
+            );
+        }
     }
 }
