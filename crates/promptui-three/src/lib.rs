@@ -2,7 +2,7 @@
 //!
 //! This crate renders a flat scene of indexed, vertex-colored triangle meshes to
 //! a tightly packed RGBA [`promptui_media::Frame`]. The frame can be shown with
-//! promptui's GraphixImage or ProtocolImage widgets.
+//! promptui's `ProtocolImage` widget.
 //!
 //! It is deliberately not a Three.js scene graph: there are no lights, materials,
 //! transforms or animations. The supported surface is a [`Three`] renderer, a

@@ -19,8 +19,8 @@ Inspired by OpenCode's TUI and similar CLI tools (Claude Code, Warp, Zed termina
 - **Code / Diff** — tree-sitter highlighted code and unified/split diff widgets
 - **Keymap** — layered bindings, sequences, leader keys, commands and focus scopes
 - **Terminal capabilities** — OSC 8 links, notifications, program status, pointer styles, theme detection
-- **Image** — graphix block art and ratatui-image protocol backends
-- **QRCode** — module matrix rendered through graphix octants
+- **Image** — ratatui-image protocol backends
+- **QRCode** — module matrix with a local block/octant renderer
 - **EmbeddedTerminal** — vt100 screen widget with optional portable-pty sessions
 - **Three** — minimal offscreen wgpu renderer producing RGBA frames
 

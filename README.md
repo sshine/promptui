@@ -37,13 +37,13 @@ Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
 | `promptui-markdown` | Streaming CommonMark/GFM with tables, math, inline hooks and code blocks |
 | `promptui-keymap` | Layered key bindings, sequences, commands and focus scopes |
 | `promptui-terminal` | App-driven OSC helpers and terminal capability detection |
-| `promptui-media` | `GraphixImage` (block art) and `ProtocolImage` (Sixel/Kitty/iTerm2) |
-| `promptui-qrcode` | QR codes rendered through graphix octants |
+| `promptui-media` | `ProtocolImage` for Sixel/Kitty/iTerm2 and half-block images |
+| `promptui-qrcode` | QR codes with a local block/octant renderer |
 | `promptui-embedded-terminal` | `vt100` terminal widget with optional PTY sessions |
 | `promptui-three` | Minimal offscreen `wgpu` renderer producing RGBA frames |
 
 `promptui-media`, `promptui-qrcode` and `promptui-three` are not published
-because the pinned `graphix` dependency is git-only.
+yet.
 
 ## Examples
 

@@ -39,7 +39,6 @@ tree-sitter-yaml = "0.7"
 crokey = "1.5"
 
 # Media, QR codes, embedded terminals and 3D
-graphix = { git = "https://github.com/sshine/graphix", rev = "2fc9d71f67ada43d302249da34f86a9d1110065f" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 portable-pty = "0.9"
 qrcode = { version = "0.14", default-features = false }

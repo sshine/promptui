@@ -55,7 +55,7 @@ jobs:
         run: nix develop -c just doc
 
       - name: Package check
-        run: nix develop -c cargo package --workspace --exclude promptui-media --exclude promptui-qrcode --exclude promptui-three
+        run: nix develop -c cargo package --workspace
 
       - name: Publish to crates.io
         if: startsWith(github.ref, 'refs/tags/v')
