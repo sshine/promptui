@@ -10,9 +10,7 @@ description = "Streaming CommonMark/GFM widget for promptui"
 workspace = true
 
 [dependencies]
-promptui-core.workspace = true
 promptui-code.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
-thiserror.workspace = true
 unicode-width.workspace = true
