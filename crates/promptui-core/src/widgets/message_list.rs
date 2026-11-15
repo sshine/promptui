@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::widgets::agent_scope::DisplayMode;
 use crate::widgets::draw::draw_text;
 use crate::widgets::padding::Padding;
-use crate::widgets::scroll_box::Scrollable;
+use crate::widgets::scroll_box::{ScrollAlign, ScrollBox, Scrollable};
 use crate::widgets::truncated_block::TruncatedBlock;
 use crate::widgets::word_wrap::count_wrapped_lines;
 
@@ -99,6 +99,8 @@ fn plain_text(text: &Text) -> String {
 ///
 /// Blocks are displayed bottom-aligned (most recent at the bottom).
 /// Scrolling is managed externally by a [`ScrollBox`](crate::widgets::scroll_box::ScrollBox).
+/// [`MessageList::scroll_to_block`], [`MessageList::ensure_block_visible`], and
+/// [`MessageList::scroll_to_latest`] translate block indices into scroll actions.
 ///
 /// Supports [`DisplayMode::Full`] (default) for complete rendering and
 /// [`DisplayMode::Compact`] for summarized single-line rendering.
@@ -189,6 +191,105 @@ impl MessageList {
     /// Get a mutable reference to a block by index.
     pub fn block_mut(&mut self, index: usize) -> Option<&mut ContentBlock> {
         self.blocks.get_mut(index)
+    }
+
+    /// Top row of a block in content coordinates for a given content width.
+    ///
+    /// `width` is the width passed to [`Scrollable::content_height`] (the
+    /// content area, excluding any scrollbar). Returns `None` when the block
+    /// does not exist or the width leaves no room for text.
+    pub fn block_start_row(&self, index: usize, width: u16) -> Option<u16> {
+        let text_width = width.checked_sub(self.h_overhead())?;
+        if text_width == 0 || index >= self.blocks.len() {
+            return None;
+        }
+
+        let mut row: u16 = 0;
+        for (i, block) in self.blocks.iter().take(index).enumerate() {
+            let mode = self.effective_mode(i);
+            row = row.saturating_add(self.block_height(block, text_width, mode));
+            // Every block before `index` is followed by a separator because
+            // `index` itself still exists in the list.
+            row = row.saturating_add(1);
+        }
+        Some(row)
+    }
+
+    /// Height of a block in rows for a given content width.
+    ///
+    /// The height excludes the separator that follows the block.
+    pub fn block_height_at(&self, index: usize, width: u16) -> Option<u16> {
+        let text_width = width.checked_sub(self.h_overhead())?;
+        if text_width == 0 {
+            return None;
+        }
+        let block = self.blocks.get(index)?;
+        Some(self.block_height(block, text_width, self.effective_mode(index)))
+    }
+
+    /// Scroll `scroll` so the start of `index` is at the top of the viewport.
+    ///
+    /// Returns `false` when the block does not exist or the width is unusable.
+    pub fn scroll_to_block(&self, scroll: &mut ScrollBox, index: usize, width: u16) -> bool {
+        match self.block_start_row(index, width) {
+            Some(row) => {
+                scroll.scroll_to(row);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Scroll the minimum amount needed to make block `index` visible.
+    ///
+    /// Blocks taller than the viewport show their first row. Returns `false`
+    /// when the block does not exist or the width is unusable.
+    pub fn ensure_block_visible(&self, scroll: &mut ScrollBox, index: usize, width: u16) -> bool {
+        let (Some(start), Some(height)) = (
+            self.block_start_row(index, width),
+            self.block_height_at(index, width),
+        ) else {
+            return false;
+        };
+        if height == 0 {
+            return false;
+        }
+
+        let viewport = scroll.viewport_height();
+        let position = scroll.position();
+        let visible_end = position.saturating_add(viewport);
+        let end = start.saturating_add(height);
+
+        if height > viewport {
+            // A tall block cannot fit. Leave it alone when its top is already
+            // visible; otherwise bring the top into view.
+            if start < position || start >= visible_end {
+                scroll.ensure_visible(start, ScrollAlign::Start);
+            }
+        } else if start < position {
+            scroll.ensure_visible(start, ScrollAlign::Start);
+        } else if end > visible_end {
+            scroll.ensure_visible(end.saturating_sub(1), ScrollAlign::End);
+        }
+        true
+    }
+
+    /// Scroll to the newest block and resume follow-tail mode.
+    ///
+    /// Returns `false` when the list is empty.
+    pub fn scroll_to_latest(&self, scroll: &mut ScrollBox) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        scroll.scroll_to_bottom();
+        true
+    }
+
+    /// Whether the attached scroll box is currently following the tail.
+    ///
+    /// An empty message list has no tail to follow.
+    pub fn is_following_tail(&self, scroll: &ScrollBox) -> bool {
+        !self.blocks.is_empty() && scroll.is_following()
     }
 
     /// Replace the content of the last message block with plain text
@@ -929,5 +1030,144 @@ mod tests {
         });
         // Compact tool call = 1 line
         assert_eq!(ml.content_height(40), 1);
+    }
+
+    #[test]
+    fn block_start_rows_include_separators() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(Role::User, "one"));
+        ml.push(Message::plain(Role::Assistant, "two"));
+        ml.push(Message::plain(Role::User, "three"));
+
+        assert_eq!(ml.block_start_row(0, 40), Some(0));
+        assert_eq!(ml.block_start_row(1, 40), Some(2));
+        assert_eq!(ml.block_start_row(2, 40), Some(4));
+        assert_eq!(ml.block_start_row(3, 40), None);
+        assert_eq!(ml.block_start_row(0, 0), None);
+        assert_eq!(ml.block_height_at(1, 40), Some(1));
+        assert_eq!(ml.block_height_at(3, 40), None);
+    }
+
+    #[test]
+    fn block_start_rows_respect_multiline_and_compact_modes() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(Role::User, "a\nb\nc"));
+        ml.push(Message::plain(Role::Assistant, "d"));
+
+        // First block is 3 rows, then one separator.
+        assert_eq!(ml.block_start_row(1, 40), Some(4));
+
+        ml.set_display_mode(DisplayMode::Compact);
+        assert_eq!(ml.block_start_row(1, 40), Some(2));
+    }
+
+    #[test]
+    fn block_start_row_requires_text_width() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(Role::User, "hello"));
+        // Overhead is one border column, so width 1 leaves no text width.
+        assert_eq!(ml.block_start_row(0, 1), None);
+        assert_eq!(ml.block_height_at(0, 1), None);
+        assert_eq!(ml.block_start_row(0, 2), Some(0));
+    }
+
+    #[test]
+    fn scroll_to_block_sets_position_and_reports_invalid_indices() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(Role::User, "one"));
+        ml.push(Message::plain(Role::Assistant, "two"));
+        ml.push(Message::plain(Role::User, "three"));
+
+        let mut sb = ScrollBox::new();
+        let area = Rect::new(0, 0, 41, 2);
+        let mut buf = Buffer::empty(area);
+        sb.render(area, &mut buf, &ml);
+        assert_eq!(sb.position(), 3);
+
+        assert!(ml.scroll_to_block(&mut sb, 0, 40));
+        assert_eq!(sb.position(), 0);
+
+        assert!(ml.scroll_to_block(&mut sb, 2, 40));
+        assert_eq!(sb.position(), 3);
+        assert!(sb.is_following());
+
+        assert!(!ml.scroll_to_block(&mut sb, 99, 40));
+        assert_eq!(sb.position(), 3);
+    }
+
+    #[test]
+    fn ensure_block_visible_scrolls_minimally() {
+        let mut ml = MessageList::new(Theme::default());
+        for text in ["one", "two", "three", "four", "five"] {
+            ml.push(Message::plain(Role::User, text));
+        }
+
+        let mut sb = ScrollBox::new();
+        let area = Rect::new(0, 0, 41, 3);
+        let mut buf = Buffer::empty(area);
+        sb.render(area, &mut buf, &ml);
+        assert_eq!(sb.position(), 6);
+
+        // Block 0 is above the viewport.
+        assert!(ml.ensure_block_visible(&mut sb, 0, 40));
+        assert_eq!(sb.position(), 0);
+
+        // Block 2 (row 4) is below the viewport; align its bottom edge.
+        assert!(ml.ensure_block_visible(&mut sb, 2, 40));
+        assert_eq!(sb.position(), 2);
+
+        // Block 1 is already visible: no movement.
+        assert!(ml.ensure_block_visible(&mut sb, 1, 40));
+        assert_eq!(sb.position(), 2);
+
+        // Block 4 (row 8) is below the viewport.
+        assert!(ml.ensure_block_visible(&mut sb, 4, 40));
+        assert_eq!(sb.position(), 6);
+
+        assert!(!ml.ensure_block_visible(&mut sb, 99, 40));
+        assert_eq!(sb.position(), 6);
+    }
+
+    #[test]
+    fn ensure_tall_block_visible_shows_its_top() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(
+            Role::Assistant,
+            "line0\nline1\nline2\nline3\nline4\nline5",
+        ));
+
+        let mut sb = ScrollBox::new();
+        let area = Rect::new(0, 0, 41, 2);
+        let mut buf = Buffer::empty(area);
+        sb.render(area, &mut buf, &ml);
+        assert_eq!(sb.position(), 4);
+
+        assert!(ml.ensure_block_visible(&mut sb, 0, 40));
+        assert_eq!(sb.position(), 0);
+    }
+
+    #[test]
+    fn follow_tail_state_and_scroll_to_latest() {
+        let mut ml = MessageList::new(Theme::default());
+        ml.push(Message::plain(Role::User, "one"));
+        ml.push(Message::plain(Role::Assistant, "two"));
+        ml.push(Message::plain(Role::User, "three"));
+
+        let mut sb = ScrollBox::new();
+        let area = Rect::new(0, 0, 41, 2);
+        let mut buf = Buffer::empty(area);
+        sb.render(area, &mut buf, &ml);
+        assert!(ml.is_following_tail(&sb));
+
+        sb.scroll_up(1);
+        assert!(!ml.is_following_tail(&sb));
+
+        assert!(ml.scroll_to_latest(&mut sb));
+        assert!(ml.is_following_tail(&sb));
+
+        let empty = MessageList::new(Theme::default());
+        let mut empty_scroll = ScrollBox::new();
+        assert!(!empty.scroll_to_latest(&mut empty_scroll));
+        assert!(!empty.is_following_tail(&empty_scroll));
     }
 }
