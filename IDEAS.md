@@ -5,15 +5,24 @@ Inspired by OpenCode's TUI and similar CLI tools (Claude Code, Warp, Zed termina
 ## Already built
 
 - **Theme** — semantic color palette with OpenCode dark defaults
-- **Input** — crossterm key event abstraction (Enter vs Newline, Ctrl combos, word nav)
+- **Input** — crossterm key event abstraction (Enter vs Newline, Ctrl combos, word nav, mouse clicks)
 - **Spinner** — animated spinner with preset styles (moon phases, breathing dot, wave ripple)
+- **AnimationSystem** — shared application-owned clock for all animations
 - **Padding** — uniform/symmetric/directional spacing utility
-- **WordWrap** — Unicode-aware word-boundary wrapping with character fallback
+- **WordWrap** — Unicode-aware word-boundary wrapping with alignment, grapheme, CJK and tab handling
 - **Scrollbar** — vertical scrollbar with half-block sub-cell precision
-- **ScrollBox** — bottom-aligned scrollable container with auto-hide scrollbar
+- **ScrollBox** — follow-tail scrollable container with anchors, sticky bottom and scroll events
 - **MessageList** — chat message list with role indicators, word wrap, Scrollable trait
-- **TextField** — multi-line word-wrapping text input with cursor management
+- **TextField** — multi-line word-wrapping text input with selection, extmarks, mouse clicks and cursor management
 - **StatusBar** — mode label, activity spinner, model name, CWD, token count
+- **Markdown** — streaming CommonMark/GFM with tables, math, inline hooks and code blocks
+- **Code / Diff** — tree-sitter highlighted code and unified/split diff widgets
+- **Keymap** — layered bindings, sequences, leader keys, commands and focus scopes
+- **Terminal capabilities** — OSC 8 links, notifications, program status, pointer styles, theme detection
+- **Image** — graphix block art and ratatui-image protocol backends
+- **QRCode** — module matrix rendered through graphix octants
+- **EmbeddedTerminal** — vt100 screen widget with optional portable-pty sessions
+- **Three** — minimal offscreen wgpu renderer producing RGBA frames
 
 ## Layout & Chrome
 

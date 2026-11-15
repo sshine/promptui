@@ -1884,7 +1884,6 @@ dependencies = [
  "insta",
  "ratatui",
  "thiserror 2.0.21",
- "tracing",
  "unicode-linebreak",
  "unicode-segmentation",
  "unicode-width",

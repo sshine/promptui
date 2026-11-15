@@ -14,7 +14,6 @@ workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
