@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -6,6 +6,7 @@ use ratatui::style::Style;
 use ratatui::text::Text;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
+use crate::animation::{Animated, AnimationSystem, Tick, split_duration};
 use crate::theme::Theme;
 use crate::widgets::padding::Padding;
 use crate::widgets::word_wrap::count_wrapped_lines;
@@ -22,18 +23,44 @@ const STREAM_CURSOR: &str = "▌";
 /// Character-by-character text reveal that simulates streaming output.
 ///
 /// Text is pushed externally via [`push_str`](StreamingText::push_str) and a
-/// reveal cursor advances on each [`tick`](StreamingText::tick), making
-/// characters visible at a configurable rate.
+/// reveal cursor advances when the widget receives a shared [`Tick`]. The
+/// reveal rate is exact: if one tick spans several intervals, enough
+/// characters are revealed for the whole elapsed time, and leftover time is
+/// carried into the next tick.
+///
+/// ```
+/// use std::time::{Duration, Instant};
+///
+/// use promptui_core::animation::AnimationSystem;
+/// use promptui_core::theme::Theme;
+/// use promptui_core::widgets::streaming_text::StreamingText;
+///
+/// let mut clock = AnimationSystem::starting_at(Instant::now());
+/// let mut text = StreamingText::new(Theme::default());
+/// text.push_str("hello");
+///
+/// assert!(text.advance(&clock.advance(Duration::from_millis(30))));
+/// assert_eq!(text.revealed_text(), "he");
+/// ```
+///
+/// The legacy [`tick`](StreamingText::tick) method is kept for compatibility
+/// but owns a private real-time clock. Prefer [`advance`](StreamingText::advance)
+/// with the application's shared clock.
 pub struct StreamingText {
     buffer: String,
     /// Number of *characters* (not bytes) currently revealed.
     revealed: usize,
     chars_per_tick: usize,
     interval: Duration,
-    last_tick: Instant,
+    /// Time accumulated toward the next reveal step.
+    accumulator: Duration,
     done: bool,
+    parked: bool,
     theme: Theme,
     padding: Padding,
+    /// Real-time clock used only by the compatibility [`tick`](StreamingText::tick)
+    /// method.
+    compat: AnimationSystem,
 }
 
 impl StreamingText {
@@ -43,10 +70,12 @@ impl StreamingText {
             revealed: 0,
             chars_per_tick: 2,
             interval: Duration::from_millis(30),
-            last_tick: Instant::now(),
+            accumulator: Duration::ZERO,
             done: false,
+            parked: false,
             theme,
             padding: Padding::uniform(0),
+            compat: AnimationSystem::new(),
         }
     }
 
@@ -61,24 +90,48 @@ impl StreamingText {
         }
     }
 
-    /// Advance the reveal cursor. Returns `true` if the visible text changed.
-    pub fn tick(&mut self) -> bool {
+    /// Advance the reveal cursor to a shared clock tick.
+    ///
+    /// Returns `true` when the visible text changed. Parked widgets and
+    /// widgets with nothing left to reveal ignore ticks. A single tick can
+    /// reveal several steps when it spans several intervals.
+    pub fn advance(&mut self, tick: &Tick) -> bool {
+        if self.parked || tick.is_empty() {
+            return false;
+        }
+
         let total = self.buffer.chars().count();
         if self.revealed >= total {
             return false;
         }
-        let now = Instant::now();
-        if now.duration_since(self.last_tick) < self.interval {
+
+        self.accumulator = self.accumulator.saturating_add(tick.delta());
+        let (steps, remainder) = split_duration(self.accumulator, self.interval);
+        self.accumulator = remainder;
+        if steps == 0 {
             return false;
         }
-        self.last_tick = now;
-        let new_revealed = (self.revealed + self.chars_per_tick).min(total);
+
+        let step_chars = usize::try_from(steps)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(self.chars_per_tick);
+        let new_revealed = self.revealed.saturating_add(step_chars).min(total);
         if new_revealed != self.revealed {
             self.revealed = new_revealed;
             true
         } else {
             false
         }
+    }
+
+    /// Advance using a private real-time clock.
+    ///
+    /// Equivalent to calling [`AnimationSystem::tick`] and passing the result
+    /// to [`advance`](StreamingText::advance). Prefer sharing one
+    /// [`AnimationSystem`] between all animated widgets.
+    pub fn tick(&mut self) -> bool {
+        let tick = self.compat.tick();
+        self.advance(&tick)
     }
 
     /// Mark that no more text will arrive. The reveal animation continues
@@ -90,6 +143,7 @@ impl StreamingText {
     /// Instantly reveal all buffered text, skipping the animation.
     pub fn reveal_all(&mut self) {
         self.revealed = self.buffer.chars().count();
+        self.accumulator = Duration::ZERO;
     }
 
     /// Whether the stream is done and all text has been revealed.
@@ -122,6 +176,30 @@ impl StreamingText {
         self.padding = padding;
     }
 
+    /// Stop accepting animation time.
+    ///
+    /// The currently revealed text remains visible and rendering still works,
+    /// but [`advance`](StreamingText::advance) and [`tick`](StreamingText::tick)
+    /// return `false` until the widget is unparked. Use this for messages that
+    /// are scrolled out of view or otherwise hidden.
+    pub fn park(&mut self) {
+        self.parked = true;
+    }
+
+    /// Resume accepting animation time after [`park`](StreamingText::park).
+    ///
+    /// The legacy real-time clock is restarted so time spent parked does not
+    /// reveal text in a burst.
+    pub fn unpark(&mut self) {
+        self.parked = false;
+        self.compat = AnimationSystem::new();
+    }
+
+    /// Whether the widget is parked.
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
     /// Compute the visual height needed for the currently revealed text.
     pub fn content_height(&self, width: u16) -> u16 {
         let text_width = width.saturating_sub(BORDER_WIDTH + self.padding.horizontal());
@@ -144,6 +222,16 @@ impl StreamingText {
         } else {
             format!("{}{}", revealed, STREAM_CURSOR)
         }
+    }
+}
+
+impl Animated for StreamingText {
+    fn advance(&mut self, tick: &Tick) -> bool {
+        StreamingText::advance(self, tick)
+    }
+
+    fn is_running(&self) -> bool {
+        !self.parked
     }
 }
 
@@ -209,11 +297,21 @@ mod tests {
         StreamingText::new(Theme::default())
     }
 
+    fn millis(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn tick(delta_ms: u64) -> Tick {
+        Tick::new(millis(delta_ms), millis(delta_ms), 1)
+    }
+
     #[test]
     fn empty_initially() {
         let s = st();
         assert_eq!(s.revealed_text(), "");
         assert!(!s.is_finished());
+        assert!(!s.is_parked());
+        assert!(s.is_running());
     }
 
     #[test]
@@ -227,19 +325,39 @@ mod tests {
     fn tick_reveals_chars() {
         let mut s = st();
         s.push_str("hello world");
-        // Force the interval to have elapsed
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        assert!(s.tick());
+        assert!(s.advance(&tick(30)));
         // Default chars_per_tick is 2
         assert_eq!(s.revealed_text(), "he");
+    }
+
+    #[test]
+    fn large_delta_reveals_multiple_steps() {
+        let mut s = st();
+        s.push_str("hello world");
+        // Three 30 ms intervals reveal 3 * 2 characters.
+        assert!(s.advance(&tick(90)));
+        assert_eq!(s.revealed_text(), "hello ");
+    }
+
+    #[test]
+    fn leftover_time_is_carried_between_ticks() {
+        let mut s = st();
+        s.push_str("hello world");
+
+        assert!(!s.advance(&tick(20)));
+        assert!(s.advance(&tick(10)));
+        assert_eq!(s.revealed_text(), "he");
+
+        assert!(!s.advance(&tick(10)));
+        assert!(s.advance(&tick(20)));
+        assert_eq!(s.revealed_text(), "hell");
     }
 
     #[test]
     fn tick_clamps_to_buffer_length() {
         let mut s = st();
         s.push_str("hi");
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(100)));
         assert_eq!(s.revealed_text(), "hi");
     }
 
@@ -265,8 +383,7 @@ mod tests {
         let mut s = st();
         s.push_str("hi");
         s.finish();
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        assert!(s.tick()); // reveals "hi"
+        assert!(s.advance(&tick(30)));
         assert!(s.is_finished());
     }
 
@@ -285,6 +402,7 @@ mod tests {
         let mut s = st();
         s.push_str("hi");
         s.reveal_all();
+        assert!(!s.advance(&tick(100)));
         assert!(!s.tick());
     }
 
@@ -292,8 +410,9 @@ mod tests {
     fn tick_returns_false_before_interval() {
         let mut s = st();
         s.push_str("hello");
-        // last_tick is now, so interval hasn't elapsed
-        assert!(!s.tick());
+        assert!(!s.advance(&tick(10)));
+        assert_eq!(s.revealed_text(), "");
+        assert!(!s.advance(&Tick::ZERO));
         assert_eq!(s.revealed_text(), "");
     }
 
@@ -302,8 +421,7 @@ mod tests {
         let mut s = st();
         s.set_chars_per_tick(5);
         s.push_str("hello world");
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert_eq!(s.revealed_text(), "hello");
     }
 
@@ -312,8 +430,7 @@ mod tests {
         let mut s = st();
         s.push_str("héllo 🌍");
         s.set_chars_per_tick(3);
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert_eq!(s.revealed_text(), "hél");
     }
 
@@ -321,8 +438,7 @@ mod tests {
     fn display_text_includes_cursor_when_partially_revealed() {
         let mut s = st();
         s.push_str("hello");
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick(); // reveals "he", 3 chars remain
+        assert!(s.advance(&tick(30))); // reveals "he", 3 chars remain
         assert_eq!(s.display_text(), "he▌");
     }
 
@@ -345,7 +461,7 @@ mod tests {
         assert_eq!(s.content_height(40), 1);
     }
 
-    // Regression: finish() must not prevent tick() from revealing text.
+    // Regression: finish() must not prevent advance() from revealing text.
     // Previously finish() instantly revealed all text AND tick() bailed
     // out when done==true, so the chat example never saw intermediate
     // updates and the message stayed empty.
@@ -356,17 +472,14 @@ mod tests {
         s.finish(); // marks done, but does NOT reveal
         assert_eq!(s.revealed_text(), ""); // nothing visible yet
 
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        assert!(s.tick()); // reveals 2 chars
+        assert!(s.advance(&tick(30))); // reveals 2 chars
         assert_eq!(s.revealed_text(), "ab");
         assert!(!s.is_finished()); // still more to go
 
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert_eq!(s.revealed_text(), "abcd");
 
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert_eq!(s.revealed_text(), "abcdef");
         assert!(s.is_finished()); // now fully done
     }
@@ -379,8 +492,7 @@ mod tests {
         s.set_chars_per_tick(100);
         s.push_str("hello world");
         s.finish();
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert!(s.is_finished());
         assert_eq!(s.revealed_text(), "hello world");
     }
@@ -393,15 +505,74 @@ mod tests {
         s.finish();
 
         // Partially revealed — cursor should show
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert!(s.display_text().ends_with(STREAM_CURSOR));
 
         // Fully revealed + done — no cursor
         s.set_chars_per_tick(100);
-        s.last_tick = Instant::now() - Duration::from_millis(100);
-        s.tick();
+        assert!(s.advance(&tick(30)));
         assert!(!s.display_text().ends_with(STREAM_CURSOR));
         assert_eq!(s.display_text(), "hello");
+    }
+
+    #[test]
+    fn parked_widget_does_not_advance() {
+        let mut s = st();
+        s.push_str("hello");
+        s.park();
+
+        assert!(s.is_parked());
+        assert!(!s.is_running());
+        assert!(!s.advance(&tick(300)));
+        assert!(!s.tick());
+        assert_eq!(s.revealed_text(), "");
+
+        s.unpark();
+        assert!(!s.is_parked());
+        assert!(s.is_running());
+        assert!(s.advance(&tick(30)));
+        assert_eq!(s.revealed_text(), "he");
+    }
+
+    #[test]
+    fn parked_widget_keeps_revealed_text_visible() {
+        let mut s = st();
+        s.push_str("hello");
+        assert!(s.advance(&tick(30)));
+        s.park();
+        assert_eq!(s.revealed_text(), "he");
+        assert_eq!(s.display_text(), "he▌");
+    }
+
+    #[test]
+    fn zero_interval_reveals_one_step_per_non_empty_tick() {
+        let mut s = st();
+        s.set_interval(Duration::ZERO);
+        s.push_str("hello");
+
+        assert!(s.advance(&tick(1)));
+        assert_eq!(s.revealed_text(), "he");
+        assert!(!s.advance(&Tick::ZERO));
+        assert_eq!(s.revealed_text(), "he");
+    }
+
+    #[test]
+    fn two_streams_stay_in_lockstep() {
+        use crate::animation::AnimationSystem;
+        use std::time::Instant;
+
+        let mut clock = AnimationSystem::starting_at(Instant::now());
+        let mut first = st();
+        let mut second = st();
+        first.push_str("hello world");
+        second.push_str("hello world");
+
+        for _ in 0..3 {
+            let tick = clock.advance(millis(30));
+            assert_eq!(first.advance(&tick), second.advance(&tick));
+            assert_eq!(first.revealed_text(), second.revealed_text());
+        }
+
+        assert_eq!(first.revealed_text(), "hello ");
     }
 }
