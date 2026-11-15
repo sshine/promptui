@@ -1,9 +1,9 @@
 //! QR code widget for promptui.
 //!
 //! [`QrCode`] encodes a payload with the [`qrcode`] crate, rasterizes the
-//! module matrix (including a configurable quiet zone) and renders it through
-//! [`promptui_media::GraphixImage`] using graphix's finest [`Mode::Octant`]
-//! cell matrix. The qrcode crate's image and SVG renderers are not used.
+//! module matrix (including a configurable quiet zone) and paints the matrix
+//! directly into a ratatui [`Buffer`] with a local 2x4 block-octant renderer.
+//! The qrcode crate's image and SVG renderers are not used.
 //!
 //! ```no_run
 //! use promptui_qrcode::QrCode;
@@ -19,11 +19,10 @@
 
 use std::fmt;
 
-use graphix::Mode;
 use image::{Rgb, RgbImage};
-use promptui_media::{Frame, GraphixImage};
+use promptui_media::Frame;
 use qrcode::{Color as ModuleColor, QrCode as EncodedQr};
-use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
 use thiserror::Error;
 
 pub use qrcode::{EcLevel, Version, types::QrError};
@@ -93,10 +92,11 @@ pub enum Error {
 /// A rendered QR code widget.
 ///
 /// The module matrix includes the quiet zone. The raster frame is square:
-/// `(module_count + 2 * quiet_zone) * module_size` pixels per side. Rendering
-/// goes through [`GraphixImage`] in [`Mode::Octant`], so each terminal cell
-/// carries a 2x4 subcell matrix and the quiet zone is preserved by the image's
-/// aspect-ratio fit.
+/// `(module_count + 2 * quiet_zone) * module_size` pixels per side. Terminal
+/// rendering samples that square matrix into 2x4 block-octant subcells, so
+/// modules stay square: one terminal cell covers two modules horizontally and
+/// four vertically. The top-left corner of the area is used; the grid is
+/// shrunk to the largest square that fits.
 #[derive(Clone)]
 pub struct QrCode {
     payload: Vec<u8>,
@@ -105,7 +105,6 @@ pub struct QrCode {
     matrix: Vec<bool>,
     matrix_width: usize,
     frame: Frame,
-    image: GraphixImage,
 }
 
 impl fmt::Debug for QrCode {
@@ -210,7 +209,6 @@ impl QrCode {
             if is_dark { dark } else { light }
         });
         let frame = Frame::from_rgb_image(&rgb)?;
-        let image = GraphixImage::from_frame(&frame, Mode::Octant);
 
         Ok(Self {
             payload: payload.to_vec(),
@@ -219,7 +217,6 @@ impl QrCode {
             matrix,
             matrix_width: raster_width,
             frame,
-            image,
         })
     }
 
@@ -286,33 +283,157 @@ impl QrCode {
         &self.frame
     }
 
-    /// The graphix image used for rendering, always [`Mode::Octant`].
-    pub fn graphix_image(&self) -> &GraphixImage {
-        &self.image
-    }
-
-    /// Render the QR code to a graphix cell grid fitted into `area`.
-    pub fn render_cells(&self, area: Rect) -> Vec<Vec<graphix::Cell>> {
-        self.image.render_cells(area)
+    /// Paint the QR code into `buf`, fitted into `area`.
+    ///
+    /// The output is the largest square 2x4-subcell grid that fits, anchored
+    /// at the top-left of `area`. Dark modules use [`QrColors::dark`] as the
+    /// foreground; light modules and the quiet zone use [`QrColors::light`] as
+    /// the background.
+    pub fn render_into(&self, area: Rect, buf: &mut Buffer) {
+        paint_matrix(
+            &self.matrix,
+            self.matrix_width,
+            area,
+            buf,
+            self.options.colors,
+        );
     }
 }
 
 impl Widget for QrCode {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        Widget::render(&self.image, area, buf);
+        self.render_into(area, buf);
     }
 }
 
 impl Widget for &QrCode {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        Widget::render(&self.image, area, buf);
+        self.render_into(area, buf);
     }
+}
+
+/// The 2x4 block-octant subcell size for a render area.
+///
+/// One terminal cell has two subcolumns and four subrows. A square image needs
+/// twice as many columns as rows, so the returned grid always satisfies
+/// `cols == 2 * rows`. Returns `(0, 0)` when no square grid fits.
+fn grid_size(area: Rect) -> (u16, u16) {
+    if area.is_empty() {
+        return (0, 0);
+    }
+    let max_subcols = u32::from(area.width) * 2;
+    let max_subrows = u32::from(area.height) * 4;
+    let side = max_subcols.min(max_subrows) & !3;
+    let cols = u16::try_from(side / 2).unwrap_or(0);
+    let rows = u16::try_from(side / 4).unwrap_or(0);
+    (cols, rows)
+}
+
+/// Paint a square module matrix with 2x4 octant subcells.
+fn paint_matrix(
+    matrix: &[bool],
+    matrix_width: usize,
+    area: Rect,
+    buf: &mut Buffer,
+    colors: QrColors,
+) {
+    let (cols, rows) = grid_size(area);
+    if matrix_width == 0 || cols == 0 || rows == 0 {
+        return;
+    }
+
+    let side = usize::from(cols) * 2;
+    let fg = Color::Rgb(colors.dark[0], colors.dark[1], colors.dark[2]);
+    let bg = Color::Rgb(colors.light[0], colors.light[1], colors.light[2]);
+
+    for cy in 0..usize::from(rows) {
+        for cx in 0..usize::from(cols) {
+            let mut bits = 0u8;
+            for sub_y in 0..4usize {
+                let module_y = (cy * 4 + sub_y) * matrix_width / side;
+                for sub_x in 0..2usize {
+                    let module_x = (cx * 2 + sub_x) * matrix_width / side;
+                    let index = module_y
+                        .saturating_mul(matrix_width)
+                        .saturating_add(module_x);
+                    if matrix.get(index).copied().unwrap_or(false) {
+                        bits |= 1 << (sub_y * 2 + sub_x);
+                    }
+                }
+            }
+
+            let x = area.x.saturating_add(u16::try_from(cx).unwrap_or(u16::MAX));
+            let y = area.y.saturating_add(u16::try_from(cy).unwrap_or(u16::MAX));
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            let mut encoded = [0; 4];
+            cell.set_symbol(octant_char(bits).encode_utf8(&mut encoded));
+            cell.set_fg(fg);
+            cell.set_bg(bg);
+        }
+    }
+}
+
+/// The sixteen 2x2 quadrant patterns, indexed by the bits
+/// `upper-left | upper-right<<1 | lower-left<<2 | lower-right<<3`.
+const QUADRANTS: [char; 16] = [
+    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+];
+
+/// If the 2x4 pattern collapses to a 2x2 quadrant, return its Block Elements
+/// glyph. Octant rendering reuses these rather than encoding them twice.
+fn quadrant_char(bits: u8) -> Option<char> {
+    let bit = |n: u8| (bits >> n) & 1;
+    let uniform = bit(0) == bit(2) && bit(1) == bit(3) && bit(4) == bit(6) && bit(5) == bit(7);
+    uniform.then(|| {
+        let index = bit(0) | bit(1) << 1 | bit(4) << 2 | bit(5) << 3;
+        QUADRANTS[usize::from(index)]
+    })
+}
+
+/// The ten non-quadrant 2x4 patterns encoded outside the octant block, as
+/// `(pattern, glyph)`.
+const OCTANT_EXTRAS: [(u8, char); 10] = [
+    (0b0000_0001, '\u{1CEA8}'), // top-left cell
+    (0b0000_0010, '\u{1CEAB}'), // top-right cell
+    (0b0000_0011, '\u{1FB82}'), // top row
+    (0b0001_0100, '\u{1FBE6}'), // left middle pair
+    (0b0010_1000, '\u{1FBE7}'), // right middle pair
+    (0b0011_1111, '\u{1FB85}'), // top three rows
+    (0b0100_0000, '\u{1CEA3}'), // bottom-left cell
+    (0b1000_0000, '\u{1CEA0}'), // bottom-right cell
+    (0b1100_0000, '\u{2582}'),  // bottom row
+    (0b1111_1100, '\u{2586}'),  // bottom three rows
+];
+
+/// If `bits` is one of the 26 patterns encoded outside the octant block,
+/// return the pre-existing glyph.
+fn octant_reused(bits: u8) -> Option<char> {
+    quadrant_char(bits).or_else(|| {
+        OCTANT_EXTRAS
+            .iter()
+            .find_map(|(pattern, glyph)| (*pattern == bits).then_some(*glyph))
+    })
+}
+
+/// The glyph for a 2x4 octant pattern (bits 0..=7, row-major).
+///
+/// The 230 octant glyphs (U+1CD00..=U+1CDE5, Unicode 16.0) run in ascending
+/// pattern value, skipping the 26 patterns already encoded as Block Elements
+/// or other legacy block glyphs.
+fn octant_char(bits: u8) -> char {
+    octant_reused(bits).unwrap_or_else(|| {
+        let rank = (0..bits)
+            .filter(|pattern| octant_reused(*pattern).is_none())
+            .count() as u32;
+        char::from_u32(0x1CD00 + rank).unwrap_or('█')
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use graphix::Rgb as GraphixRgb;
 
     fn qr(payload: &[u8]) -> QrCode {
         match QrCode::new(payload) {
@@ -326,6 +447,22 @@ mod tests {
             Ok(qr) => qr,
             Err(error) => panic!("valid payload rejected: {error}"),
         }
+    }
+
+    fn matrix_with(width: usize, dark: &[(usize, usize)]) -> Vec<bool> {
+        let mut matrix = vec![false; width * width];
+        for (x, y) in dark {
+            if let Some(module) = matrix.get_mut(y * width + x) {
+                *module = true;
+            }
+        }
+        matrix
+    }
+
+    fn paint(matrix: &[bool], width: usize, area: Rect) -> Buffer {
+        let mut buf = Buffer::empty(area);
+        paint_matrix(matrix, width, area, &mut buf, QrColors::default());
+        buf
     }
 
     #[test]
@@ -467,35 +604,82 @@ mod tests {
     }
 
     #[test]
-    fn renders_through_octant_cells() {
+    fn grid_size_keeps_octant_subcells_square() {
+        assert_eq!(grid_size(Rect::new(0, 0, 20, 10)), (20, 10));
+        assert_eq!(grid_size(Rect::new(0, 0, 10, 10)), (10, 5));
+        assert_eq!(grid_size(Rect::new(0, 0, 100, 1)), (2, 1));
+        assert_eq!(grid_size(Rect::new(0, 0, 1, 10)), (0, 0));
+        assert_eq!(grid_size(Rect::new(0, 0, 0, 10)), (0, 0));
+    }
+
+    #[test]
+    fn representative_octant_cells() {
+        // A 4x4 matrix in a 2x1 area maps each module to one subcell. The
+        // first cell covers the left two columns across all four rows.
+        let area = Rect::new(0, 0, 2, 1);
+
+        let all_light = paint(&[false; 16], 4, area);
+        assert_eq!(all_light[(0, 0)].symbol(), " ");
+        assert_eq!(all_light[(0, 0)].fg, Color::Rgb(0, 0, 0));
+        assert_eq!(all_light[(0, 0)].bg, Color::Rgb(255, 255, 255));
+
+        let all_dark = paint(&[true; 16], 4, area);
+        assert_eq!(all_dark[(0, 0)].symbol(), "█");
+
+        let top_row = paint(&matrix_with(4, &[(0, 0), (1, 0)]), 4, area);
+        assert_eq!(top_row[(0, 0)].symbol(), '\u{1FB82}'.to_string()); // upper one quarter
+
+        let left_column = paint(&matrix_with(4, &[(0, 0), (0, 1), (0, 2), (0, 3)]), 4, area);
+        assert_eq!(left_column[(0, 0)].symbol(), "▌");
+
+        let top_left = paint(&matrix_with(4, &[(0, 0)]), 4, area);
+        assert_eq!(top_left[(0, 0)].symbol(), '\u{1CEA8}'.to_string());
+
+        let bottom_right = paint(&matrix_with(4, &[(3, 3)]), 4, area);
+        assert_eq!(bottom_right[(1, 0)].symbol(), '\u{1CEA0}'.to_string());
+    }
+
+    #[test]
+    fn renders_qr_code_into_the_buffer() {
         let qr = qr(b"OCTANT");
-        let area = Rect::new(0, 0, 20, 10);
+        let area = Rect::new(2, 3, 20, 10);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 20));
 
-        assert_eq!(qr.graphix_image().mode(), Mode::Octant);
-
-        let cells = qr.render_cells(area);
-        assert!(!cells.is_empty());
-        assert!(cells.iter().all(|row| !row.is_empty()));
-
-        let mut buf = Buffer::empty(area);
         Widget::render(&qr, area, &mut buf);
-        assert_eq!(buf[(0, 0)].symbol(), cells[0][0].ch.to_string());
 
-        let light = GraphixRgb {
-            r: 255,
-            g: 255,
-            b: 255,
+        // The top-left cell is inside the quiet zone.
+        assert_eq!(buf[(2, 3)].symbol(), " ");
+        assert_eq!(buf[(2, 3)].fg, Color::Rgb(0, 0, 0));
+        assert_eq!(buf[(2, 3)].bg, Color::Rgb(255, 255, 255));
+
+        let has_full_block = (3..13).any(|y| (2..22).any(|x| buf[(x, y)].symbol() == "█"));
+        assert!(has_full_block, "the finder patterns should render dark");
+
+        let mut second = Buffer::empty(Rect::new(0, 0, 30, 20));
+        Widget::render(&qr, area, &mut second);
+        assert_eq!(buf[(2, 3)].symbol(), second[(2, 3)].symbol());
+        assert_eq!(buf[(10, 8)].symbol(), second[(10, 8)].symbol());
+        assert_eq!(buf[(10, 8)].fg, second[(10, 8)].fg);
+        assert_eq!(buf[(10, 8)].bg, second[(10, 8)].bg);
+    }
+
+    #[test]
+    fn custom_colors_reach_the_buffer() {
+        let colors = QrColors {
+            dark: [10, 20, 30],
+            light: [200, 210, 220],
         };
-        let dark = GraphixRgb { r: 0, g: 0, b: 0 };
-        let has_light = cells
-            .iter()
-            .flatten()
-            .any(|cell| cell.fg == light || cell.bg == light);
-        let has_dark = cells
-            .iter()
-            .flatten()
-            .any(|cell| cell.fg == dark || cell.bg == dark);
-        assert!(has_light, "octant cells should contain light modules");
-        assert!(has_dark, "octant cells should contain dark modules");
+        let options = QrOptions {
+            colors,
+            ..QrOptions::default()
+        };
+        let qr = qr_with(b"COLOR", options);
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buf = Buffer::empty(area);
+
+        Widget::render(&qr, area, &mut buf);
+
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(10, 20, 30));
+        assert_eq!(buf[(0, 0)].bg, Color::Rgb(200, 210, 220));
     }
 }
