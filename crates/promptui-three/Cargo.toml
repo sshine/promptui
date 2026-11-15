@@ -1,0 +1,19 @@
+[package]
+name = "promptui-three"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal offscreen wgpu renderer for promptui"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+image.workspace = true
+pollster.workspace = true
+promptui-media.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

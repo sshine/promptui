@@ -1,0 +1,18 @@
+[package]
+name = "promptui-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming CommonMark/GFM widget for promptui"
+
+[lints]
+workspace = true
+
+[dependencies]
+promptui-core.workspace = true
+promptui-code.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+thiserror.workspace = true
+unicode-width.workspace = true

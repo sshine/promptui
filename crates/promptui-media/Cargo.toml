@@ -1,0 +1,18 @@
+[package]
+name = "promptui-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Image and frame widgets for promptui"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+graphix.workspace = true
+image.workspace = true
+ratatui.workspace = true
+ratatui-image.workspace = true
+thiserror.workspace = true

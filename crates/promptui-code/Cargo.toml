@@ -1,0 +1,25 @@
+[package]
+name = "promptui-code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Code and diff widgets with tree-sitter highlighting for promptui"
+
+[lints]
+workspace = true
+
+[dependencies]
+promptui-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-highlight.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-md.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-toml-ng.workspace = true
+tree-sitter-yaml.workspace = true
+unicode-width.workspace = true

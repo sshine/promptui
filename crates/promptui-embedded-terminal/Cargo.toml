@@ -1,0 +1,17 @@
+[package]
+name = "promptui-embedded-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded terminal widget for promptui"
+
+[lints]
+workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+ratatui.workspace = true
+thiserror.workspace = true
+tui-term.workspace = true
+vt100.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "promptui-qrcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "QR code widget for promptui"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+graphix.workspace = true
+image.workspace = true
+promptui-media.workspace = true
+qrcode.workspace = true
+ratatui.workspace = true
+thiserror.workspace = true

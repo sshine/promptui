@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "examples"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sshine/promptui"
@@ -16,11 +16,47 @@ unwrap_used = "deny"
 
 [workspace.dependencies]
 # Internal crates
-promptui-core = { version = "0.1.2", path = "crates/promptui-core" }
+promptui-core = { version = "0.2.0", path = "crates/promptui-core" }
+promptui-code = { version = "0.2.0", path = "crates/promptui-code" }
+promptui-keymap = { version = "0.2.0", path = "crates/promptui-keymap" }
+promptui-markdown = { version = "0.2.0", path = "crates/promptui-markdown" }
+promptui-media = { version = "0.2.0", path = "crates/promptui-media" }
+promptui-qrcode = { version = "0.2.0", path = "crates/promptui-qrcode" }
+promptui-terminal = { version = "0.2.0", path = "crates/promptui-terminal" }
+promptui-three = { version = "0.2.0", path = "crates/promptui-three" }
+promptui-embedded-terminal = { version = "0.2.0", path = "crates/promptui-embedded-terminal" }
 
 # TUI
 ratatui = "0.30"
 crossterm = "0.29"
+
+# Markdown and syntax highlighting
+pulldown-cmark = "0.13"
+similar = "3"
+tree-sitter = "0.27"
+tree-sitter-highlight = "0.27"
+tree-sitter-json = "0.24"
+tree-sitter-md = "0.5"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-yaml = "0.7"
+
+# Key bindings
+crokey = "1.5"
+
+# Media, QR codes, embedded terminals and 3D
+graphix = { git = "https://github.com/sshine/graphix", rev = "2fc9d71f67ada43d302249da34f86a9d1110065f" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+portable-pty = "0.9"
+qrcode = { version = "0.14", default-features = false }
+ratatui-image = { version = "11.1", default-features = false, features = ["crossterm"] }
+tui-term = "0.3"
+vt100 = "0.18"
+wgpu = "30"
+
+# Numeric helpers for GPU buffers
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
 
 # Error handling
 thiserror = "2"
@@ -33,6 +69,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 futures = "0.3"
 
 # Unicode
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 
 # Misc

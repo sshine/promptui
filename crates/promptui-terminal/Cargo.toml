@@ -1,0 +1,15 @@
+[package]
+name = "promptui-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal capability detection and OSC helpers for promptui"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

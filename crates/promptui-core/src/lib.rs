@@ -1,5 +1,7 @@
 /// A TUI widget collection for Ratatui based on OpenCode's CLI.
+pub mod animation;
 pub mod focus;
 pub mod input;
+pub mod selection;
 pub mod theme;
 pub mod widgets;
