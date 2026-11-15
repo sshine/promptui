@@ -18,7 +18,13 @@ unwrap_used = "deny"
 # Internal crates
 promptui-core = { version = "0.2.0", path = "crates/promptui-core" }
 promptui-code = { version = "0.2.0", path = "crates/promptui-code" }
+promptui-embedded-terminal = { version = "0.2.0", path = "crates/promptui-embedded-terminal" }
+promptui-keymap = { version = "0.2.0", path = "crates/promptui-keymap" }
+promptui-markdown = { version = "0.2.0", path = "crates/promptui-markdown" }
 promptui-media = { version = "0.2.0", path = "crates/promptui-media" }
+promptui-qrcode = { version = "0.2.0", path = "crates/promptui-qrcode" }
+promptui-terminal = { version = "0.2.0", path = "crates/promptui-terminal" }
+promptui-three = { version = "0.2.0", path = "crates/promptui-three" }
 
 # TUI
 ratatui = "0.30"

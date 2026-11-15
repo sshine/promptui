@@ -12,6 +12,14 @@ workspace = true
 
 [dependencies]
 promptui-core.workspace = true
+promptui-code.workspace = true
+promptui-embedded-terminal.workspace = true
+promptui-keymap.workspace = true
+promptui-markdown.workspace = true
+promptui-media.workspace = true
+promptui-qrcode.workspace = true
+promptui-terminal.workspace = true
+promptui-three.workspace = true
 ratatui.workspace = true
 crossterm = { workspace = true, features = ["event-stream"] }
 tokio.workspace = true
@@ -29,3 +37,7 @@ path = "chat.rs"
 [[bin]]
 name = "demo2"
 path = "demo2.rs"
+
+[[bin]]
+name = "demo3"
+path = "demo3.rs"

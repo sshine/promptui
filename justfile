@@ -32,6 +32,9 @@ demo:
 demo2:
     cargo run -p promptui-examples --bin demo2
 
+demo3:
+    cargo run -p promptui-examples --bin demo3
+
 # Generate documentation
 doc *args='':
     cargo doc --no-deps --all-features {{args}}

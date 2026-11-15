@@ -50,6 +50,7 @@ yet.
 ```
 cargo run -p promptui-examples --bin chat
 cargo run -p promptui-examples --bin demo2
+cargo run -p promptui-examples --bin demo3
 cargo run -p promptui-examples --bin hello
 ```
 
