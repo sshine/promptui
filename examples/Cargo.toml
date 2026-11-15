@@ -3,6 +3,8 @@ name = "promptui-examples"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Examples for the promptui widget collection"
 publish = false
 
 [lints]
