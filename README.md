@@ -42,8 +42,7 @@ Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
 | `promptui-embedded-terminal` | `vt100` terminal widget with optional PTY sessions |
 | `promptui-three` | Minimal offscreen `wgpu` renderer producing RGBA frames |
 
-`promptui-media`, `promptui-qrcode` and `promptui-three` are not published
-yet.
+`promptui-three` is not published yet.
 
 ## Examples
 
@@ -51,8 +50,13 @@ yet.
 cargo run -p promptui-examples --bin chat
 cargo run -p promptui-examples --bin demo2
 cargo run -p promptui-examples --bin demo3
+cargo run -p promptui-examples --bin media
+cargo run -p promptui-examples --bin qrcode
+cargo run -p promptui-examples --bin three
 cargo run -p promptui-examples --bin hello
 ```
+
+`media`, `qrcode` and `three` are focused viewers for the media, QR and 3D crates.
 
 ## Development
 

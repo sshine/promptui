@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - 'v*'
+  # Publishes crate versions missing from an existing release, without moving its tag.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag to publish, for example v0.2.0
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.version || github.ref_name }}
 
 # The release job writes the GitHub release after the crates are on the registry.
 permissions:
@@ -21,13 +31,13 @@ jobs:
       - uses: ./.github/actions/setup-nix
 
       # Cheap, and it fails before the longer checks if the tag names a different version.
-      - run: nix develop -c just check-version "${GITHUB_REF_NAME}"
+      - run: nix develop -c just check-version "${RELEASE_TAG}"
 
       - uses: ./.github/actions/checks
 
-  # One tag releases every publishable crate, because they inherit one workspace version.
-  # A single command publishes them in dependency order and waits for each version to
-  # reach the index before publishing the crates that depend on it.
+  # One release publishes every crate version missing from the registry, because they
+  # inherit one workspace version. A dispatch reuses an existing tag to publish a crate
+  # that was held back when that tag was first released.
   publish:
     needs: gate
     runs-on: ubuntu-latest
@@ -42,7 +52,13 @@ jobs:
         run: nix develop -c just publish
 
       # Last, so a failed publish leaves no GitHub release that claims otherwise.
-      - name: Create the GitHub release
+      - name: Create the GitHub release if missing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" --generate-notes
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
+              echo "GitHub release ${RELEASE_TAG} already exists"
+          else
+              gh release create "${RELEASE_TAG}" --generate-notes
+          fi

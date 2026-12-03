@@ -41,3 +41,15 @@ path = "demo2.rs"
 [[bin]]
 name = "demo3"
 path = "demo3.rs"
+
+[[bin]]
+name = "media"
+path = "media.rs"
+
+[[bin]]
+name = "qrcode"
+path = "qrcode.rs"
+
+[[bin]]
+name = "three"
+path = "three.rs"
