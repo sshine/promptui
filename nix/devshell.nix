@@ -21,6 +21,7 @@
           pkgs.deadnix
           pkgs.stdenv.cc
           pkgs.git
+          pkgs.jq
           pkgs.just
         ];
 

@@ -39,8 +39,44 @@ demo3:
 doc *args='':
     cargo doc --no-deps --all-features {{args}}
 
+# Crates that stay out of packaging because they are not published yet
+unpublished_excludes := "--exclude promptui-examples --exclude promptui-media --exclude promptui-qrcode --exclude promptui-three"
+
+# Verify Cargo.lock is in step with the manifests
+lock-check:
+    cargo metadata --locked --format-version 1 > /dev/null
+
+# Verify every publishable member packages cleanly
+package-check:
+    cargo package --locked --workspace {{unpublished_excludes}} --allow-dirty
+
+# Verify every publishable crate without uploading any of them
+publish-check:
+    cargo publish --locked --workspace --dry-run --allow-dirty
+
+# Publish every publishable crate, in dependency order
+publish:
+    cargo publish --locked --workspace
+
+# Assert the release tag, every crate version and every internal dependency agree
+check-version version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want="{{version}}"
+    want="${want#v}"
+    versions="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)"
+    if [ "$versions" != "$want" ]; then
+        echo "tag {{version}} does not match workspace versions: $(echo "$versions" | tr '\n' ' ')" >&2
+        exit 1
+    fi
+    deps="$(sed -n 's/^promptui-[a-z-]* = { version = "\([^"]*\)".*/\1/p' Cargo.toml | sort -u)"
+    if [ "$deps" != "$want" ]; then
+        echo "tag {{version}} does not match internal dependency versions: $(echo "$deps" | tr '\n' ' ')" >&2
+        exit 1
+    fi
+
 # Run CI checks locally
-ci: fmt-check lint test doc build
+ci: fmt-check lint test doc build lock-check package-check publish-check
     @echo "All CI checks passed!"
 
 # Watch for changes and run tests

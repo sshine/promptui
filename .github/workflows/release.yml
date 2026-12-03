@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# The release job writes the GitHub release after the crates are on the registry.
+permissions:
+  contents: write
+
+jobs:
+  # Everything downstream waits on this, so nothing ships that the checks did not approve.
+  # cargo publish --workspace verifies and packages every publishable crate before it
+  # uploads any of them, but this job is what keeps the tag and the manifests aligned.
+  gate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1, 2025-12-02
+      - uses: ./.github/actions/setup-nix
+
+      # Cheap, and it fails before the longer checks if the tag names a different version.
+      - run: nix develop -c just check-version "${GITHUB_REF_NAME}"
+
+      - uses: ./.github/actions/checks
+
+  # One tag releases every publishable crate, because they inherit one workspace version.
+  # A single command publishes them in dependency order and waits for each version to
+  # reach the index before publishing the crates that depend on it.
+  publish:
+    needs: gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1, 2025-12-02
+      - uses: ./.github/actions/setup-nix
+
+      - name: Publish the crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: nix develop -c just publish
+
+      # Last, so a failed publish leaves no GitHub release that claims otherwise.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" --generate-notes
