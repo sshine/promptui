@@ -59,74 +59,32 @@ lock-check:
 package-check:
     cargo package --locked --workspace {{unpublished_excludes}} --allow-dirty
 
-# Verify every publishable crate without uploading any of them
+# Report which publishable crate versions are already on crates.io
+release-status:
+    bash scripts/release.sh status
+
+# Verify every crate version that still needs publishing
 publish-check:
-    cargo publish --locked --workspace --dry-run --allow-dirty
+    bash scripts/release.sh check
 
 # Publish crate versions that are not on the registry yet, in dependency order
 publish:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "promptui-core") | .version')"
-    crates=(promptui-core promptui-code promptui-markdown promptui-media promptui-qrcode promptui-keymap promptui-terminal promptui-embedded-terminal)
-    missing=()
-    old=()
-    new=()
-    for crate in "${crates[@]}"; do
-        published="$(curl -sS -A promptui-release "https://crates.io/api/v1/crates/$crate/versions" 2>/dev/null | jq -r --arg version "$version" '.versions[]? | select(.num == $version) | .num' || true)"
-        if [ -z "$published" ]; then
-            missing+=("$crate")
-            status="$(curl -sS -A promptui-release -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$crate" || true)"
-            if [ "$status" = "404" ]; then
-                new+=("$crate")
-            else
-                old+=("$crate")
-            fi
-        fi
-    done
-    if [ "${#missing[@]}" -eq 0 ]; then
-        echo "All publishable crates at $version are already on crates.io"
-        exit 0
-    fi
-    publish_packages() {
-        local -a packages=("$@")
-        local -a args=()
-        for crate in "${packages[@]}"; do
-            args+=(--package "$crate")
-        done
-        cargo publish --locked "${args[@]}"
-    }
-    # crates.io allows a burst of five brand-new crate names, then one every ten
-    # minutes. Existing crate names do not count against that limit.
-    if [ "${#new[@]}" -gt 5 ]; then
-        publish_packages "${new[@]:0:5}" "${old[@]}"
-        echo "Waiting for the new-crate rate limit before publishing: ${new[*]:5}"
-        sleep 620
-        publish_packages "${new[@]:5}"
-    else
-        echo "Publishing: ${missing[*]}"
-        publish_packages "${missing[@]}"
-    fi
+    bash scripts/release.sh publish
 
-# Assert the release tag, every crate version and every internal dependency agree
+# Assert every crate and internal dependency uses the workspace version
+version-check:
+    bash scripts/release.sh version-check
+
+# Set the workspace version and internal dependency requirements together
+bump version:
+    cargo set-version --workspace {{version}}
+
+# Assert the release tag names the workspace version
 check-version version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    want="{{version}}"
-    want="${want#v}"
-    versions="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)"
-    if [ "$versions" != "$want" ]; then
-        echo "tag {{version}} does not match workspace versions: $(echo "$versions" | tr '\n' ' ')" >&2
-        exit 1
-    fi
-    deps="$(sed -n 's/^promptui-[a-z-]* = { version = "\([^"]*\)".*/\1/p' Cargo.toml | sort -u)"
-    if [ "$deps" != "$want" ]; then
-        echo "tag {{version}} does not match internal dependency versions: $(echo "$deps" | tr '\n' ' ')" >&2
-        exit 1
-    fi
+    bash scripts/release.sh version-check {{version}}
 
 # Run CI checks locally
-ci: fmt-check lint test doc build lock-check package-check publish-check
+ci: fmt-check lint test doc build lock-check version-check package-check publish-check
     @echo "All CI checks passed!"
 
 # Watch for changes and run tests

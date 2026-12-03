@@ -17,6 +17,7 @@
           config.treefmt.build.wrapper
           config.hk-nix.package
           pkgs.cargo-watch
+          pkgs.cargo-edit
           pkgs.cargo-insta
           pkgs.curl
           pkgs.deadnix

@@ -35,6 +35,11 @@ runs:
       shell: bash
       run: nix develop -c just lock-check
 
+    # Catches a crate or internal dependency left behind on an older version.
+    - name: Version check
+      shell: bash
+      run: nix develop -c just version-check
+
     # Ahead of any publish, so a manifest or include/exclude mistake surfaces while it is
     # still reversible.
     - name: Package check
