@@ -58,10 +58,18 @@ publish-check:
 publish:
     #!/usr/bin/env bash
     set -euo pipefail
+    version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "promptui-core") | .version')"
+    for crate in promptui-core promptui-code promptui-markdown promptui-keymap promptui-terminal promptui-embedded-terminal; do
+        published="$(curl -sS -A promptui-release "https://crates.io/api/v1/crates/$crate/versions" 2>/dev/null | jq -r --arg version "$version" '.versions[]? | select(.num == $version) | .num' || true)"
+        if [ -n "$published" ]; then
+            echo "$crate v$version is already published" >&2
+            exit 1
+        fi
+    done
     # crates.io allows a burst of five brand-new crate names, then one every ten minutes.
     # The first release therefore stages five crates and waits before the sixth. Later
     # versions of an existing crate do not count as new crate names.
-    status="$(curl -sS -A promptui-release -o /dev/null -w '%{http_code}' https://crates.io/api/v1/crates/promptui-core)"
+    status="$(curl -sS -A promptui-release -o /dev/null -w '%{http_code}' https://crates.io/api/v1/crates/promptui-core || true)"
     if [ "$status" = "200" ]; then
         cargo publish --locked --workspace
     else
