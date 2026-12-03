@@ -56,7 +56,25 @@ publish-check:
 
 # Publish every publishable crate, in dependency order
 publish:
-    cargo publish --locked --workspace
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # crates.io allows a burst of five brand-new crate names, then one every ten minutes.
+    # The first release therefore stages five crates and waits before the sixth. Later
+    # versions of an existing crate do not count as new crate names.
+    status="$(curl -sS -A promptui-release -o /dev/null -w '%{http_code}' https://crates.io/api/v1/crates/promptui-core)"
+    if [ "$status" = "200" ]; then
+        cargo publish --locked --workspace
+    else
+        cargo publish --locked \
+            --package promptui-core \
+            --package promptui-code \
+            --package promptui-markdown \
+            --package promptui-keymap \
+            --package promptui-terminal
+        echo "Waiting for the new-crate rate limit before publishing promptui-embedded-terminal."
+        sleep 620
+        cargo publish --locked --package promptui-embedded-terminal
+    fi
 
 # Assert the release tag, every crate version and every internal dependency agree
 check-version version:

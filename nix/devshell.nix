@@ -18,6 +18,7 @@
           config.hk-nix.package
           pkgs.cargo-watch
           pkgs.cargo-insta
+          pkgs.curl
           pkgs.deadnix
           pkgs.stdenv.cc
           pkgs.git
