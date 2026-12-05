@@ -27,6 +27,7 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 | `text_field` | Single-line input with cursor |
 | `todo_list` | Checklist with progress |
 | `truncated_block` | Height-capped block with overflow marker |
+| `turn_activity` | Per-turn activity summary, one-line item rows and item details |
 | `word_wrap` | Unicode-aware line breaking, alignment and width methods |
 
 Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
