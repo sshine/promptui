@@ -30,8 +30,20 @@ pub enum Input {
     WordForward,
     /// Ctrl+Left: move cursor to previous word boundary.
     WordBackward,
-    /// Ctrl+Backspace: delete word backward.
+    /// Ctrl+Backspace, Ctrl+W, Ctrl+H or Alt+Backspace: delete word backward.
+    ///
+    /// [`crate::text_input::TextInputState`] routes this through its kill ring;
+    /// a bare [`crate::widgets::text_field::TextField`] just deletes.
     DeleteWordBackward,
+    /// Ctrl+U: delete from the cursor to the start of the logical line.
+    ///
+    /// [`crate::text_input::TextInputState`] kills the text instead, so Ctrl+Y
+    /// can yank it back.
+    KillToLineStart,
+    /// Ctrl+K: delete from the cursor to the end of the logical line.
+    ///
+    /// [`crate::text_input::TextInputState`] kills the text instead.
+    KillToLineEnd,
 
     /// Shift+Left: move cursor left while extending the selection.
     SelectLeft,
@@ -56,11 +68,20 @@ pub enum Input {
     /// Cmd+A / Super+A: select the entire buffer.
     SelectAll,
 
-    /// Ctrl+U: clear the entire buffer.
+    /// Clear the entire buffer on demand.
+    ///
+    /// Ctrl+U maps to [`Input::KillToLineStart`] instead, so a composer can
+    /// keep the killed text in a kill ring.
     ClearAll,
 
     /// Ctrl+A: toggle agent overview focus.
     CtrlA,
+
+    /// Ctrl+Y: yank the most recent kill at the cursor.
+    ///
+    /// Only [`crate::text_input::TextInputState`] has a kill ring; a bare
+    /// [`crate::widgets::text_field::TextField`] ignores this.
+    Yank,
 
     Esc,
     /// An unrecognized key event.
@@ -83,6 +104,10 @@ impl From<KeyEvent> for Input {
             KeyCode::Char('a') if sup => Input::SelectAll,
             KeyCode::Char('c') if ctrl => Input::Esc,
             KeyCode::Char('u') if ctrl => Input::ClearAll,
+            KeyCode::Char('k') if ctrl => Input::KillToLineEnd,
+            KeyCode::Char('w') if ctrl => Input::DeleteWordBackward,
+            KeyCode::Char('h') if ctrl => Input::DeleteWordBackward,
+            KeyCode::Char('y') if ctrl => Input::Yank,
             KeyCode::Char('a') if ctrl => Input::CtrlA,
 
             // Shift+arrow / Home / End: extend the selection.
@@ -99,8 +124,9 @@ impl From<KeyEvent> for Input {
             KeyCode::Right if sup => Input::LineEnd,
             KeyCode::Left if sup => Input::LineStart,
 
-            // Ctrl+Backspace: delete word; Cmd+Backspace: delete to line start.
+            // Ctrl/Alt+Backspace: delete word; Cmd+Backspace: delete to line start.
             KeyCode::Backspace if ctrl => Input::DeleteWordBackward,
+            KeyCode::Backspace if alt => Input::DeleteWordBackward,
             KeyCode::Backspace if sup => Input::DeleteToLineStart,
             KeyCode::Delete if sup => Input::DeleteToLineEnd,
 
@@ -217,9 +243,27 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_u_maps_to_clear_all() {
+    fn ctrl_u_maps_to_kill_to_line_start() {
         let key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         assert_eq!(Input::from(key), Input::ClearAll);
+    }
+
+    #[test]
+    fn ctrl_k_maps_to_kill_to_line_end() {
+        let key = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(Input::from(key), Input::KillToLineEnd);
+    }
+
+    #[test]
+    fn readline_word_kill_and_yank_spellings_are_folded() {
+        for code in [KeyCode::Char('w'), KeyCode::Char('h')] {
+            let key = KeyEvent::new(code, KeyModifiers::CONTROL);
+            assert_eq!(Input::from(key), Input::DeleteWordBackward);
+        }
+        let alt_backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(Input::from(alt_backspace), Input::DeleteWordBackward);
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(Input::from(ctrl_y), Input::Yank);
     }
 
     #[test]

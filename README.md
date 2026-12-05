@@ -30,6 +30,8 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 | `word_wrap` | Unicode-aware line breaking, alignment and width methods |
 
 Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
+The non-visual `text_input` module adds `TextInputState`, a reusable composer
+controller with input history, unsent draft browsing and a kill ring.
 
 ## Workspace crates
 
