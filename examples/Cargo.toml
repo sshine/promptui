@@ -53,3 +53,7 @@ path = "qrcode.rs"
 [[bin]]
 name = "three"
 path = "three.rs"
+
+[[bin]]
+name = "turn-activity"
+path = "turn_activity.rs"
