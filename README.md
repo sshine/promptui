@@ -12,9 +12,12 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 | `agent_scope` | Nested agent context with focus handling |
 | `border_box` | Rounded-border container |
 | `breadcrumb` | Path-style navigation trail |
+| `command_popup` | Slash-command palette with prefix completion |
+| `confirm_dialog` | Centered confirmation modal over a dimmed background |
 | `message_list` | Scrollable chat transcript |
 | `notice` | Inline info, warning and error callouts |
 | `padding` | Inset wrapper for any widget |
+| `popup` | Filterable, scrollable selection overlay |
 | `questionnaire` | Multi-question prompt flow |
 | `scroll_box` | Viewport with scroll state |
 | `scrollbar` | Standalone scrollbar indicator |
