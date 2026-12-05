@@ -48,6 +48,23 @@ pub enum TextFieldAction {
 /// and selection/cursor modifiers after that.
 pub type StyleFn = Box<dyn Fn(usize, usize, char) -> Option<Style>>;
 
+/// A restorable snapshot of a [`TextField`].
+///
+/// Restoring a snapshot replaces the buffer, cursor, selection and scroll
+/// offset in one step, without replaying characters. Extmarks are not part of
+/// the snapshot and are cleared by [`TextField::set_state`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextFieldState {
+    /// The full text, with logical lines joined by newlines.
+    pub content: String,
+    /// The cursor position, unless a non-empty selection overrides it.
+    pub cursor: Position,
+    /// The active selection, if any.
+    pub selection: Option<Selection>,
+    /// The visual line scrolled out of view at the top.
+    pub scroll_offset: u16,
+}
+
 /// A word-wrapping text input widget with dynamic height.
 ///
 /// Owns its state (text content, cursor position, selection, extmarks) and
@@ -171,6 +188,58 @@ impl TextField {
         self.selection_anchor = None;
         self.scroll_offset = 0;
         self.extmarks.clear();
+    }
+
+    // --- Snapshot API ---
+
+    /// Returns a restorable snapshot of the content, cursor, selection and
+    /// scroll offset.
+    pub fn state(&self) -> TextFieldState {
+        TextFieldState {
+            content: self.content(),
+            cursor: self.cursor(),
+            selection: self.selection(),
+            scroll_offset: self.scroll_offset,
+        }
+    }
+
+    /// Restores a snapshot.
+    ///
+    /// Content is split into logical lines without replaying input events.
+    /// Positions are clamped to the restored text. A non-empty selection's
+    /// active end becomes the cursor; otherwise `state.cursor` is used. Extmarks
+    /// are cleared because they refer to the previous buffer.
+    pub fn set_state(&mut self, state: TextFieldState) {
+        self.lines = state.content.split('\n').map(str::to_string).collect();
+        self.cursor = self.clamp_position(state.cursor).into();
+        self.selection_anchor = None;
+        if let Some(selection) = state.selection {
+            let anchor = self.clamp_position(selection.anchor());
+            let cursor = self.clamp_position(selection.cursor());
+            self.cursor = cursor.into();
+            if anchor != cursor {
+                self.selection_anchor = Some(anchor.into());
+            }
+        }
+        self.scroll_offset = state.scroll_offset;
+        self.extmarks.clear();
+    }
+
+    /// Replaces the buffer and moves the cursor, clearing the selection and
+    /// extmarks and resetting the scroll offset.
+    pub fn set_content(&mut self, content: &str, cursor: Position) {
+        self.set_state(TextFieldState {
+            content: content.to_string(),
+            cursor,
+            selection: None,
+            scroll_offset: 0,
+        });
+    }
+
+    /// Whether the content wraps to more than one visual line at `width`
+    /// (the total widget width, including border and scrollbar).
+    pub fn is_multiline(&self, width: u16) -> bool {
+        self.lines.len() > 1 || self.visual_line_count(width) > 1
     }
 
     // --- Selection API ---
@@ -410,9 +479,63 @@ impl TextField {
         content_height + self.padding.vertical()
     }
 
-    /// The effective width used for word wrapping (content width minus cursor reserve).
-    fn wrap_width(&self) -> u16 {
+    /// The effective width used for word wrapping (content width minus cursor
+    /// reserve).
+    ///
+    /// This reflects the most recently measured widget width. Call
+    /// [`TextField::required_height`] or [`TextField::cursor_line_bounds`] with
+    /// the widget width first when computing geometry outside a render pass.
+    pub fn wrap_width(&self) -> u16 {
         self.last_content_width.saturating_sub(CURSOR_RESERVE)
+    }
+
+    /// Total number of visual (wrapped) lines at a total widget `width`.
+    ///
+    /// The width includes the border and scrollbar. Returns 0 when the content
+    /// area is too narrow to wrap anything.
+    pub fn visual_line_count(&self, width: u16) -> u16 {
+        let content_width = width.saturating_sub(self.h_overhead());
+        let wrap_width = content_width.saturating_sub(CURSOR_RESERVE);
+        if wrap_width == 0 {
+            return 0;
+        }
+        self.total_visual_lines(wrap_width)
+    }
+
+    /// Start and end cursor positions of the visual line containing the cursor.
+    ///
+    /// `width` is the total widget width, as for [`TextField::required_height`].
+    /// The returned positions are `(start, end)` in cursor coordinates: `start`
+    /// is the first character of the visual line and `end` is one past its last
+    /// character. Both lie on the same logical row. At a wrap boundary the
+    /// cursor belongs to the next visual line, matching Up/Down behaviour.
+    ///
+    /// This is the helper for "move to the start/end of the visual line when
+    /// Up/Down reaches the top/bottom edge" without changing the widget's
+    /// cursor. It also updates the remembered wrap width so a following
+    /// Up/Down uses the same geometry. Returns `None` when the width is too
+    /// narrow or the cursor cannot be mapped.
+    pub fn cursor_line_bounds(&mut self, width: u16) -> Option<(Position, Position)> {
+        let content_width = width.saturating_sub(self.h_overhead());
+        self.last_content_width = content_width;
+        let wrap_width = content_width.saturating_sub(CURSOR_RESERVE);
+        if wrap_width == 0 {
+            return None;
+        }
+
+        let target = self.cursor_visual_position(wrap_width).0;
+        let mut visual_line: u16 = 0;
+        for (row, line) in self.lines.iter().enumerate() {
+            for (start, end) in self.wrap_line_ranges(line, wrap_width) {
+                if visual_line == target {
+                    let start_char = line[..start].chars().count();
+                    let end_char = start_char + line[start..end].chars().count();
+                    return Some((Position::new(row, start_char), Position::new(row, end_char)));
+                }
+                visual_line += 1;
+            }
+        }
+        None
     }
 
     /// Total number of visual (wrapped) lines across all logical lines.
@@ -1594,6 +1717,128 @@ mod tests {
         assert_eq!(tf.cursor, (0, 2));
         tf.input(Input::Down);
         assert_eq!(tf.cursor, (1, 2));
+    }
+
+    // ====================================================================
+    // Geometry helpers used by completion popups and history recall
+    // ====================================================================
+
+    #[test]
+    fn public_wrap_width_is_content_width_minus_cursor_reserve() {
+        let mut tf = tf_with("abc");
+        tf.set_padding(Padding::uniform(0));
+        tf.required_height(10);
+        // border 1 + scrollbar 1 + cursor reserve 1.
+        assert_eq!(tf.wrap_width(), 7);
+    }
+
+    #[test]
+    fn visual_line_count_counts_wrapped_lines_at_a_narrow_width() {
+        let tf = tf_with_width("abcdef", 6);
+        assert_eq!(tf.visual_line_count(6), 2);
+
+        let tf = tf_with_width("abc\ndefgh", 6);
+        // Width 6: content 4, wrap 3 → "abc", "def", "gh".
+        assert_eq!(tf.visual_line_count(6), 3);
+    }
+
+    #[test]
+    fn visual_line_count_is_zero_without_content_width() {
+        let tf = tf_with("abcdef");
+        assert_eq!(tf.visual_line_count(0), 0);
+        assert_eq!(tf.visual_line_count(2), 0);
+    }
+
+    #[test]
+    fn is_multiline_detects_newlines_and_wrapping() {
+        let tf = tf_with("abc");
+        assert!(!tf.is_multiline(80));
+
+        let tf = tf_with("abcdef");
+        assert!(tf.is_multiline(6));
+
+        let tf = tf_with("a\nb");
+        assert!(tf.is_multiline(80));
+    }
+
+    #[test]
+    fn cursor_line_bounds_finds_the_wrapped_segment() {
+        let mut tf = tf_with_width("abcdef", 6);
+        assert_eq!(tf.wrap_width(), 3);
+
+        tf.set_cursor(pos(0, 1));
+        assert_eq!(tf.cursor_line_bounds(6), Some((pos(0, 0), pos(0, 3))));
+
+        tf.set_cursor(pos(0, 4));
+        assert_eq!(tf.cursor_line_bounds(6), Some((pos(0, 3), pos(0, 6))));
+    }
+
+    #[test]
+    fn cursor_at_a_wrap_boundary_belongs_to_the_next_line() {
+        let mut tf = tf_with_width("abcdef", 6);
+        tf.set_cursor(pos(0, 3));
+        assert_eq!(tf.cursor_line_bounds(6), Some((pos(0, 3), pos(0, 6))));
+    }
+
+    #[test]
+    fn cursor_line_bounds_handles_logical_lines_and_wide_characters() {
+        let mut tf = tf_with_width("abc\ndefgh", 6);
+        tf.set_cursor(pos(1, 4));
+        assert_eq!(tf.cursor_line_bounds(6), Some((pos(1, 3), pos(1, 5))));
+
+        let mut tf = tf_with_width("日本語", 6);
+        tf.set_cursor(pos(0, 2));
+        assert_eq!(tf.cursor_line_bounds(6), Some((pos(0, 2), pos(0, 3))));
+    }
+
+    #[test]
+    fn cursor_line_bounds_returns_none_without_width() {
+        let mut tf = tf_with("abc");
+        assert_eq!(tf.cursor_line_bounds(0), None);
+        assert_eq!(tf.cursor_line_bounds(2), None);
+    }
+
+    #[test]
+    fn state_restores_content_cursor_selection_and_scroll() {
+        let mut tf = tf_with("hello\nworld");
+        tf.set_selection(Selection::new(pos(1, 0), pos(1, 3)));
+        tf.scroll_offset = 4;
+
+        let state = tf.state();
+        assert_eq!(state.content, "hello\nworld");
+        assert_eq!(state.cursor, pos(1, 3));
+        assert_eq!(state.selection, Some(Selection::new(pos(1, 0), pos(1, 3))));
+        assert_eq!(state.scroll_offset, 4);
+
+        let mut restored = TextField::new(Theme::default());
+        restored.set_state(state);
+        assert_eq!(restored.content(), "hello\nworld");
+        assert_eq!(restored.cursor(), pos(1, 3));
+        assert_eq!(restored.selected_text().as_deref(), Some("wor"));
+        assert_eq!(restored.state().scroll_offset, 4);
+    }
+
+    #[test]
+    fn set_content_moves_the_cursor_and_clears_stale_state() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_selection(Selection::new(pos(0, 0), pos(0, 1)));
+        tf.set_content("a\nbc", pos(1, 2));
+        assert_eq!(tf.content(), "a\nbc");
+        assert_eq!(tf.cursor(), pos(1, 2));
+        assert_eq!(tf.selection(), None);
+        assert_eq!(tf.state().scroll_offset, 0);
+    }
+
+    #[test]
+    fn set_state_clamps_positions_to_the_new_content() {
+        let mut tf = TextField::new(Theme::default());
+        tf.set_state(TextFieldState {
+            content: "ab".to_string(),
+            cursor: pos(9, 9),
+            selection: None,
+            scroll_offset: 0,
+        });
+        assert_eq!(tf.cursor(), pos(0, 2));
     }
 
     // ====================================================================
