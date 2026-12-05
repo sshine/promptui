@@ -547,6 +547,52 @@ impl TextField {
         total
     }
 
+    /// Whether the cursor is at the absolute start of the buffer: the first
+    /// visual line, before its first character.
+    ///
+    /// `width` is the total widget width, as for
+    /// [`TextField::cursor_line_bounds`]. This is the boundary where a
+    /// composer may fall back from cursor motion to input-history recall.
+    pub fn is_at_visual_start(&mut self, width: u16) -> bool {
+        self.is_on_first_visual_line(width) && self.cursor.1 == 0
+    }
+
+    /// Whether the cursor is at the absolute end of the buffer: the last
+    /// visual line, after its last character.
+    ///
+    /// `width` is the total widget width, as for
+    /// [`TextField::cursor_line_bounds`]. This is the boundary where a
+    /// composer may fall back from cursor motion to input-history recall.
+    pub fn is_at_visual_end(&mut self, width: u16) -> bool {
+        self.is_on_last_visual_line(width) && self.cursor == self.end_position().into()
+    }
+
+    /// Whether the cursor is on the first visual (wrapped) line.
+    ///
+    /// The field's remembered wrap width is updated from `width`.
+    pub fn is_on_first_visual_line(&mut self, width: u16) -> bool {
+        self.prepare_visual_width(width)
+            .is_some_and(|wrap_width| self.cursor_visual_line(wrap_width) == 0)
+    }
+
+    /// Whether the cursor is on the last visual (wrapped) line.
+    ///
+    /// The field's remembered wrap width is updated from `width`.
+    pub fn is_on_last_visual_line(&mut self, width: u16) -> bool {
+        self.prepare_visual_width(width).is_some_and(|wrap_width| {
+            self.cursor_visual_line(wrap_width) + 1 == self.total_visual_lines(wrap_width)
+        })
+    }
+
+    /// Remembers the wrap width for `width` and returns it, or `None` when the
+    /// content area is too narrow to wrap anything.
+    fn prepare_visual_width(&mut self, width: u16) -> Option<u16> {
+        let content_width = width.saturating_sub(self.h_overhead());
+        self.last_content_width = content_width;
+        let wrap_width = content_width.saturating_sub(CURSOR_RESERVE);
+        (wrap_width > 0).then_some(wrap_width)
+    }
+
     fn count_line_visual_lines(&self, text: &str, width: u16) -> u16 {
         self.wrap_line_ranges(text, width).len() as u16
     }
@@ -847,6 +893,20 @@ impl TextField {
             }
             Input::DeleteToLineStart => {
                 if self.delete_to_line_start() {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
+            }
+            Input::KillToLineStart => {
+                if self.delete_to_line_start() {
+                    TextFieldAction::Edited
+                } else {
+                    TextFieldAction::Ignored
+                }
+            }
+            Input::KillToLineEnd => {
+                if self.delete_to_line_end() {
                     TextFieldAction::Edited
                 } else {
                     TextFieldAction::Ignored
@@ -1796,6 +1856,48 @@ mod tests {
         let mut tf = tf_with("abc");
         assert_eq!(tf.cursor_line_bounds(0), None);
         assert_eq!(tf.cursor_line_bounds(2), None);
+    }
+
+    #[test]
+    fn visual_start_and_end_only_report_the_absolute_edges() {
+        let mut tf = tf_with_width("abc\ndefgh", 6);
+        // Width 6: content 4, wrap 3 → "abc", "def", "gh".
+        tf.set_cursor(pos(2, 5));
+        assert!(tf.is_at_visual_end(6));
+        tf.set_cursor(pos(2, 4));
+        assert!(!tf.is_at_visual_end(6));
+
+        tf.set_cursor(pos(0, 0));
+        assert!(tf.is_at_visual_start(6));
+        tf.set_cursor(pos(1, 0));
+        assert!(!tf.is_at_visual_start(6));
+
+        // Narrow enough to wrap, but no longer at the edges.
+        tf.set_cursor(pos(0, 1));
+        assert!(!tf.is_at_visual_start(6));
+        assert!(!tf.is_at_visual_end(6));
+    }
+
+    #[test]
+    fn visual_edges_handle_wrapping_and_empty_lines() {
+        let mut tf = tf_with_width("abcdefgh", 6);
+        // wrap 3: "abc", "def", "gh".
+        tf.set_cursor(pos(0, 3));
+        assert!(!tf.is_at_visual_start(6));
+        tf.set_cursor(pos(0, 8));
+        assert!(tf.is_at_visual_end(6));
+
+        let mut tf = tf_with_width("a\n", 80);
+        tf.set_cursor(pos(1, 0));
+        assert!(tf.is_at_visual_end(80));
+        assert!(!tf.is_at_visual_start(80));
+    }
+
+    #[test]
+    fn visual_edges_are_false_without_width() {
+        let mut tf = tf_with("abc");
+        assert!(!tf.is_at_visual_start(0));
+        assert!(!tf.is_at_visual_end(0));
     }
 
     #[test]
