@@ -103,7 +103,7 @@ impl From<KeyEvent> for Input {
 
             KeyCode::Char('a') if sup => Input::SelectAll,
             KeyCode::Char('c') if ctrl => Input::Esc,
-            KeyCode::Char('u') if ctrl => Input::KillToLineStart,
+            KeyCode::Char('u') if ctrl => Input::ClearAll,
             KeyCode::Char('k') if ctrl => Input::KillToLineEnd,
             KeyCode::Char('w') if ctrl => Input::DeleteWordBackward,
             KeyCode::Char('h') if ctrl => Input::DeleteWordBackward,
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn ctrl_u_maps_to_kill_to_line_start() {
         let key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(Input::from(key), Input::KillToLineStart);
+        assert_eq!(Input::from(key), Input::ClearAll);
     }
 
     #[test]

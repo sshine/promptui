@@ -148,6 +148,13 @@ impl InputHistory {
         self.pos.is_some()
     }
 
+    /// Whether the current stack position is a sent entry rather than an
+    /// unsent draft. The app can use this to leave the composer border in
+    /// its normal colour while the unsent draft is shown.
+    pub fn current_is_sent(&self) -> bool {
+        self.pos.is_some_and(|pos| pos < self.sent.len())
+    }
+
     /// Submitted commands, oldest first.
     pub fn sent_texts(&self) -> impl Iterator<Item = &str> {
         self.sent.iter().map(|entry| entry.text.as_str())
@@ -397,6 +404,7 @@ impl TextInputState {
             Input::Up => self.vertical(field, width, true),
             Input::Down => self.vertical(field, width, false),
             Input::KillToLineStart => self.kill_line_start(field, clipboard),
+            Input::ClearAll => self.kill_all(field, clipboard),
             Input::KillToLineEnd => self.kill_line_end(field, clipboard),
             Input::DeleteWordBackward => self.kill_word_backward(field, clipboard),
             Input::Yank => self.yank(field),
@@ -516,6 +524,24 @@ impl TextInputState {
             return;
         }
         self.history.note_edit(after);
+    }
+
+    fn kill_all(
+        &mut self,
+        field: &mut TextField,
+        clipboard: Option<&dyn ClipboardSink>,
+    ) -> InputOutcome {
+        let content = field.content();
+        if content.is_empty() {
+            return InputOutcome::Ignored;
+        }
+        self.kill.push(content.clone());
+        if let Some(clipboard) = clipboard {
+            clipboard.copy(&content);
+        }
+        field.clear();
+        self.history.note_edit(String::new());
+        InputOutcome::Edited
     }
 
     fn kill_line_start(
@@ -1075,6 +1101,25 @@ mod tests {
         assert_eq!(field.content(), "first pasted");
         assert_eq!(sent(&state), vec!["first"]);
         assert_eq!(drafts(&state), vec!["new", "first pasted"]);
+    }
+
+    #[test]
+    fn ctrl_u_kills_the_whole_buffer() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "one two");
+        field.set_cursor(Position::new(0, 4));
+        assert_eq!(
+            state.handle(&mut field, Input::ClearAll, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "");
+        assert_eq!(state.kill.yank(), Some("one two"));
+        assert_eq!(
+            state.handle(&mut field, Input::Yank, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "one two");
     }
 
     #[test]
