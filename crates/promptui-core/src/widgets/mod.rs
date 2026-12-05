@@ -18,4 +18,5 @@ pub mod streaming_text;
 pub mod text_field;
 pub mod todo_list;
 pub mod truncated_block;
+pub mod turn_activity;
 pub mod word_wrap;
