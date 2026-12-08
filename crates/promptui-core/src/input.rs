@@ -83,6 +83,18 @@ pub enum Input {
     /// [`crate::widgets::text_field::TextField`] ignores this.
     Yank,
 
+    /// Ctrl+Z or Super+Z: undo the last edit chunk.
+    ///
+    /// Only [`crate::text_input::TextInputState`] has an undo buffer; a bare
+    /// [`crate::widgets::text_field::TextField`] ignores this.
+    Undo,
+
+    /// Ctrl+Shift+Z or Super+Shift+Z: redo the last undone edit chunk.
+    ///
+    /// Only [`crate::text_input::TextInputState`] has an undo buffer; a bare
+    /// [`crate::widgets::text_field::TextField`] ignores this.
+    Redo,
+
     Esc,
     /// An unrecognized key event.
     Unknown,
@@ -108,6 +120,15 @@ impl From<KeyEvent> for Input {
             KeyCode::Char('w') if ctrl => Input::DeleteWordBackward,
             KeyCode::Char('h') if ctrl => Input::DeleteWordBackward,
             KeyCode::Char('y') if ctrl => Input::Yank,
+
+            // Undo and redo. The shift check comes first: some terminals
+            // report Ctrl+Shift+Z as `char('Z')`, others as `char('z')` with
+            // both modifiers.
+            KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'z') => Input::Redo,
+            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'z') => Input::Undo,
+            KeyCode::Char(c) if sup && shift && c.eq_ignore_ascii_case(&'z') => Input::Redo,
+            KeyCode::Char(c) if sup && c.eq_ignore_ascii_case(&'z') => Input::Undo,
+
             KeyCode::Char('a') if ctrl => Input::CtrlA,
 
             // Shift+arrow / Home / End: extend the selection.
@@ -264,6 +285,33 @@ mod tests {
         assert_eq!(Input::from(alt_backspace), Input::DeleteWordBackward);
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(Input::from(ctrl_y), Input::Yank);
+    }
+
+    #[test]
+    fn ctrl_z_and_shifted_variants_map_to_undo_and_redo() {
+        for key in [
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::SUPER),
+        ] {
+            assert_eq!(Input::from(key), Input::Undo);
+        }
+        for key in [
+            KeyEvent::new(
+                KeyCode::Char('z'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(
+                KeyCode::Char('Z'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(
+                KeyCode::Char('z'),
+                KeyModifiers::SUPER | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(Input::from(key), Input::Redo);
+        }
     }
 
     #[test]

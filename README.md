@@ -32,7 +32,8 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 
 Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
 The non-visual `text_input` module adds `TextInputState`, a reusable composer
-controller with input history, unsent draft browsing and a kill ring.
+controller with input history, unsent draft browsing, a kill ring and grouped
+undo/redo.
 
 ## Workspace crates
 
@@ -60,7 +61,10 @@ cargo run -p promptui-examples --bin media
 cargo run -p promptui-examples --bin qrcode
 cargo run -p promptui-examples --bin three
 cargo run -p promptui-examples --bin hello
+cargo run -p promptui-examples --bin undo
 ```
+
+`just demo-undo` runs the centred composer undo playground.
 
 `media`, `qrcode` and `three` are focused viewers for the media, QR and 3D crates.
 

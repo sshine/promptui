@@ -57,3 +57,7 @@ path = "three.rs"
 [[bin]]
 name = "turn-activity"
 path = "turn_activity.rs"
+
+[[bin]]
+name = "undo"
+path = "undo.rs"

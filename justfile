@@ -35,6 +35,10 @@ demo2:
 demo3:
     cargo run -p promptui-examples --bin demo3
 
+# Run the centred text-input undo playground
+demo-undo:
+    cargo run -p promptui-examples --bin undo
+
 media:
     cargo run -p promptui-examples --bin media
 

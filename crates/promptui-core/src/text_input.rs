@@ -40,10 +40,28 @@
 //! clipboard can pass a [`ClipboardSink`] to
 //! [`TextInputState::handle_with_clipboard`]; promptui-core has no clipboard
 //! dependency of its own.
+//!
+//! # Undo and redo
+//!
+//! Ctrl+Z undoes the newest edit chunk and Ctrl+Shift+Z redoes it. A chunk is
+//! a contiguous run of one editing intent: typing, deleting, replacing a
+//! selection, pasting or yanking, or clearing the whole buffer. Consecutive
+//! backspaces, forward deletes, word deletes and line kills share one delete
+//! chunk even when their spellings differ. Any cursor motion, selection
+//! change, history recall, submit or different edit kind closes the run, so
+//! edits that happened at different places never undo together.
+//!
+//! Chunks snapshot the buffer, cursor, selection, scroll offset and extmarks.
+//! Undo restores the state before the run; redo restores the state after it.
+//! A new edit clears the redo stack. Submitting or recalling history clears
+//! undo, because those replace the composer's identity rather than editing it.
+//! [`TextInputState::set_text`] is the undoable replacement entry point for a
+//! completion popup or a plugin. The buffer keeps a bounded number of chunks
+//! and a bounded text budget, dropping the oldest first.
 
 use crate::input::Input;
 use crate::selection::{Position, Selection};
-use crate::widgets::text_field::{TextField, TextFieldAction};
+use crate::widgets::text_field::{TextField, TextFieldAction, UndoSnapshot};
 
 /// What handling one input event did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,7 +373,158 @@ impl KillRing {
     }
 }
 
-/// The reusable composer state: input history, kill ring, and boundary policy.
+/// How an edit participates in undo grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    /// Typed characters and newlines. Consecutive inserts share a chunk.
+    Insert,
+    /// A backspace, delete, word delete or line kill. Consecutive deletes
+    /// share a chunk even when their spellings differ.
+    Delete,
+    /// Typing over a selection. Always its own chunk.
+    Replace,
+    /// A paste or yank. Always its own chunk.
+    Paste,
+    /// Ctrl+U clearing the whole buffer. Always its own chunk.
+    KillAll,
+}
+
+impl EditKind {
+    fn mergeable(self) -> bool {
+        matches!(self, Self::Insert | Self::Delete)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UndoChunk {
+    kind: EditKind,
+    before: UndoSnapshot,
+    after: UndoSnapshot,
+}
+
+/// The default number of edit chunks kept for undo.
+const DEFAULT_MAX_CHUNKS: usize = 200;
+/// The default total text budget for undo snapshots, in bytes.
+const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reversible edit chunks with insertion and deletion runs coalesced.
+#[derive(Debug, Clone)]
+struct UndoBuffer {
+    undo: Vec<UndoChunk>,
+    redo: Vec<UndoChunk>,
+    /// The kind of the newest chunk while another edit of the same kind may
+    /// still join it.
+    open: Option<EditKind>,
+    max_chunks: usize,
+    max_bytes: usize,
+}
+
+impl Default for UndoBuffer {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            open: None,
+            max_chunks: DEFAULT_MAX_CHUNKS,
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
+impl UndoBuffer {
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.open = None;
+    }
+
+    fn break_group(&mut self) {
+        self.open = None;
+    }
+
+    fn record(&mut self, kind: EditKind, before: UndoSnapshot, after: UndoSnapshot) {
+        if before.state.content == after.state.content {
+            return;
+        }
+        self.redo.clear();
+        if kind.mergeable()
+            && self.open == Some(kind)
+            && let Some(last) = self.undo.last_mut()
+            && last.kind == kind
+        {
+            last.after = after;
+            return;
+        }
+        self.undo.push(UndoChunk {
+            kind,
+            before,
+            after,
+        });
+        self.open = kind.mergeable().then_some(kind);
+        self.trim();
+    }
+
+    fn undo(&mut self, field: &mut TextField) -> bool {
+        self.break_group();
+        let Some(chunk) = self.undo.pop() else {
+            return false;
+        };
+        field.restore_undo_snapshot(chunk.before.clone());
+        self.redo.push(chunk);
+        true
+    }
+
+    fn redo(&mut self, field: &mut TextField) -> bool {
+        self.break_group();
+        let Some(chunk) = self.redo.pop() else {
+            return false;
+        };
+        field.restore_undo_snapshot(chunk.after.clone());
+        self.undo.push(chunk);
+        true
+    }
+
+    fn trim(&mut self) {
+        while self.undo.len() > self.max_chunks {
+            self.undo.remove(0);
+        }
+        let mut bytes = self.snapshot_bytes();
+        while bytes > self.max_bytes && self.undo.len() > 1 {
+            if let Some(chunk) = self.undo.first() {
+                bytes = bytes.saturating_sub(
+                    chunk.before.state.content.len() + chunk.after.state.content.len(),
+                );
+            }
+            self.undo.remove(0);
+        }
+    }
+
+    fn snapshot_bytes(&self) -> usize {
+        self.undo
+            .iter()
+            .map(|chunk| chunk.before.state.content.len() + chunk.after.state.content.len())
+            .sum()
+    }
+}
+
+/// The reusable composer state: input history, kill ring, undo buffer, and
+/// boundary policy.
 ///
 /// The caller owns the [`TextField`] and passes it in. This type never owns a
 /// terminal or event loop, holds no globals, and does no clipboard I/O.
@@ -365,6 +534,8 @@ pub struct TextInputState {
     pub history: InputHistory,
     /// Text killed by Ctrl+U, Ctrl+K and word-delete spellings.
     pub kill: KillRing,
+    /// Reversible edit chunks for Ctrl+Z and Ctrl+Shift+Z.
+    undo: UndoBuffer,
 }
 
 impl TextInputState {
@@ -379,6 +550,80 @@ impl TextInputState {
     /// until a submit (or [`InputHistory::reset`]).
     pub fn is_browsing(&self) -> bool {
         self.history.browsing()
+    }
+
+    /// Whether at least one undoable edit chunk exists.
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// Whether at least one undone chunk can be redone.
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    /// The number of undo chunks currently kept.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.depth()
+    }
+
+    /// The number of chunks currently on the redo stack.
+    pub fn redo_depth(&self) -> usize {
+        self.undo.redo_depth()
+    }
+
+    /// Forgets all undo and redo chunks.
+    ///
+    /// Programmatic content replacement through [`TextField::set_content`] is
+    /// outside the controller; call this when that is a deliberate reset.
+    pub fn clear_undo(&mut self) {
+        self.undo.clear();
+    }
+
+    /// Ends the current coalescing run without forgetting older chunks.
+    ///
+    /// Applications that move the cursor or change the selection outside
+    /// [`Self::handle_with_clipboard`] should call this so a later edit does
+    /// not join an earlier one across the movement.
+    pub fn break_undo_group(&mut self) {
+        self.undo.break_group();
+    }
+
+    /// Undoes the newest chunk. Returns whether anything changed.
+    pub fn undo(&mut self, field: &mut TextField) -> bool {
+        let before = field.content();
+        if !self.undo.undo(field) {
+            return false;
+        }
+        self.note_edit(field, &before);
+        true
+    }
+
+    /// Redoes the newest undone chunk. Returns whether anything changed.
+    pub fn redo(&mut self, field: &mut TextField) -> bool {
+        let before = field.content();
+        if !self.undo.redo(field) {
+            return false;
+        }
+        self.note_edit(field, &before);
+        true
+    }
+
+    /// Replaces the buffer as one undoable chunk.
+    ///
+    /// This is the entry point for a completion popup or a plugin that
+    /// deliberately replaces the composer. A plain [`TextField::set_content`]
+    /// call bypasses the controller and leaves stale undo chunks behind.
+    pub fn set_text(&mut self, field: &mut TextField, text: &str) -> bool {
+        let before = field.undo_snapshot();
+        field.set_content(text, end_position(text));
+        let after = field.undo_snapshot();
+        if before.state.content == after.state.content {
+            return false;
+        }
+        self.undo.record(EditKind::Replace, before, after);
+        self.history.note_edit(field.content());
+        true
     }
 
     /// Handles one input event, leaving clipboard mirroring to the caller.
@@ -408,39 +653,95 @@ impl TextInputState {
             Input::KillToLineEnd => self.kill_line_end(field, clipboard),
             Input::DeleteWordBackward => self.kill_word_backward(field, clipboard),
             Input::Yank => self.yank(field),
+            Input::Undo => self.undo_outcome(field),
+            Input::Redo => self.redo_outcome(field),
             other => self.delegate(field, other),
         }
     }
 
-    /// Inserts pasted text at the cursor and keeps a browse session consistent.
+    /// Inserts pasted text at the cursor as one undoable chunk.
     ///
     /// Bracketed paste has no [`Input`] variant, so applications should call
     /// this instead of [`TextField::insert_str`] directly.
     pub fn insert_str(&mut self, field: &mut TextField, text: &str) -> bool {
-        let before = field.content();
+        let before = field.undo_snapshot();
         if !field.insert_str(text) {
             return false;
         }
-        self.note_edit(field, &before);
+        self.undo
+            .record(EditKind::Paste, before, field.undo_snapshot());
+        self.history.note_edit(field.content());
         true
     }
 
+    fn undo_outcome(&mut self, field: &mut TextField) -> InputOutcome {
+        if self.undo(field) {
+            InputOutcome::Edited
+        } else {
+            InputOutcome::Ignored
+        }
+    }
+
+    fn redo_outcome(&mut self, field: &mut TextField) -> InputOutcome {
+        if self.redo(field) {
+            InputOutcome::Edited
+        } else {
+            InputOutcome::Ignored
+        }
+    }
+
     fn delegate(&mut self, field: &mut TextField, input: Input) -> InputOutcome {
-        let before = field.content();
+        let before_content = field.content();
+        let kind = self.edit_kind(input, field);
+        let before = kind.map(|_| field.undo_snapshot());
         match field.input(input) {
             TextFieldAction::Submit(text) => {
+                // A submitted command belongs to the transcript, not to an
+                // undo stack that could restore it into an empty composer.
+                self.undo.clear();
                 self.history.record(text.clone());
                 InputOutcome::Submit(text)
             }
             TextFieldAction::Edited => {
-                self.note_edit(field, &before);
+                if let (Some(kind), Some(before)) = (kind, before) {
+                    self.undo.record(kind, before, field.undo_snapshot());
+                } else {
+                    // Cursor motion and selection changes split an edit run.
+                    self.undo.break_group();
+                }
+                self.note_edit(field, &before_content);
                 InputOutcome::Edited
             }
             TextFieldAction::Ignored => InputOutcome::Ignored,
         }
     }
 
+    /// The undo group an input starts, if it edits content.
+    ///
+    /// A printable character or newline over a selection replaces the
+    /// selection and is therefore its own chunk; typing into an empty cursor
+    /// joins the current insert run.
+    fn edit_kind(&self, input: Input, field: &TextField) -> Option<EditKind> {
+        match input {
+            Input::Char(_) | Input::Newline => {
+                if field.has_selection() {
+                    Some(EditKind::Replace)
+                } else {
+                    Some(EditKind::Insert)
+                }
+            }
+            Input::Backspace
+            | Input::Delete
+            | Input::DeleteWordBackward
+            | Input::DeleteToLineStart
+            | Input::DeleteToLineEnd => Some(EditKind::Delete),
+            _ => None,
+        }
+    }
+
     fn vertical(&mut self, field: &mut TextField, width: u16, up: bool) -> InputOutcome {
+        // Moving the cursor, or recalling history, ends the current edit run.
+        self.undo.break_group();
         // Once browsing starts, Up/Down always walk the stack, even when the
         // shown entry is multi-line or the cursor is mid-line. Boundary motion
         // is only for the live composer before browsing starts.
@@ -510,12 +811,16 @@ impl TextInputState {
     }
 
     /// Replace the field with the entry at the browse position, cursor at end.
-    fn show_current(&self, field: &mut TextField) {
+    ///
+    /// Recall is a separate navigation stack from undo. Keeping the two apart
+    /// avoids an undo restoring a buffer while the history cursor still points
+    /// at a different entry.
+    fn show_current(&mut self, field: &mut TextField) {
         let Some(text) = self.history.current_text().map(str::to_owned) else {
             return;
         };
-        field.clear();
-        let _ = field.insert_str(&text);
+        self.undo.clear();
+        field.set_content(&text, end_position(&text));
     }
 
     fn note_edit(&mut self, field: &mut TextField, before: &str) {
@@ -531,6 +836,7 @@ impl TextInputState {
         field: &mut TextField,
         clipboard: Option<&dyn ClipboardSink>,
     ) -> InputOutcome {
+        let before = field.undo_snapshot();
         let content = field.content();
         if content.is_empty() {
             return InputOutcome::Ignored;
@@ -540,6 +846,8 @@ impl TextInputState {
             clipboard.copy(&content);
         }
         field.clear();
+        self.undo
+            .record(EditKind::KillAll, before, field.undo_snapshot());
         self.history.note_edit(String::new());
         InputOutcome::Edited
     }
@@ -549,7 +857,7 @@ impl TextInputState {
         field: &mut TextField,
         clipboard: Option<&dyn ClipboardSink>,
     ) -> InputOutcome {
-        let before = field.content();
+        let before = field.undo_snapshot();
         let killed = take_selection(field).or_else(|| {
             let cursor = field.cursor();
             if cursor.col == 0 {
@@ -558,7 +866,7 @@ impl TextInputState {
                 take_range(field, Position::new(cursor.row, 0), cursor)
             }
         });
-        self.finish_kill(field, &before, killed, clipboard)
+        self.finish_kill(field, before, killed, clipboard)
     }
 
     fn kill_line_end(
@@ -566,7 +874,7 @@ impl TextInputState {
         field: &mut TextField,
         clipboard: Option<&dyn ClipboardSink>,
     ) -> InputOutcome {
-        let before = field.content();
+        let before = field.undo_snapshot();
         let killed = take_selection(field).or_else(|| {
             let cursor = field.cursor();
             let line_lengths: Vec<usize> = field
@@ -586,7 +894,7 @@ impl TextInputState {
             };
             take_range(field, cursor, end)
         });
-        self.finish_kill(field, &before, killed, clipboard)
+        self.finish_kill(field, before, killed, clipboard)
     }
 
     fn kill_word_backward(
@@ -594,7 +902,7 @@ impl TextInputState {
         field: &mut TextField,
         clipboard: Option<&dyn ClipboardSink>,
     ) -> InputOutcome {
-        let before = field.content();
+        let before = field.undo_snapshot();
         let killed = take_selection(field).or_else(|| {
             let end = field.cursor();
             if end.row == 0 && end.col == 0 {
@@ -606,13 +914,13 @@ impl TextInputState {
             let start = field.cursor();
             take_range(field, start, end)
         });
-        self.finish_kill(field, &before, killed, clipboard)
+        self.finish_kill(field, before, killed, clipboard)
     }
 
     fn finish_kill(
         &mut self,
         field: &mut TextField,
-        before: &str,
+        before: UndoSnapshot,
         killed: Option<String>,
         clipboard: Option<&dyn ClipboardSink>,
     ) -> InputOutcome {
@@ -623,7 +931,9 @@ impl TextInputState {
             sink.copy(&text);
         }
         self.kill.push(text);
-        self.note_edit(field, before);
+        self.undo
+            .record(EditKind::Delete, before, field.undo_snapshot());
+        self.history.note_edit(field.content());
         InputOutcome::Edited
     }
 
@@ -631,14 +941,26 @@ impl TextInputState {
         let Some(text) = self.kill.yank().map(str::to_owned) else {
             return InputOutcome::Ignored;
         };
-        let before = field.content();
+        let before = field.undo_snapshot();
         if field.insert_str(&text) {
-            self.note_edit(field, &before);
+            self.undo
+                .record(EditKind::Paste, before, field.undo_snapshot());
+            self.history.note_edit(field.content());
             InputOutcome::Edited
         } else {
             InputOutcome::Ignored
         }
     }
+}
+
+/// The cursor position after the final character of `text`.
+fn end_position(text: &str) -> Position {
+    let row = text.bytes().filter(|byte| *byte == b'\n').count();
+    let col = text
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count());
+    Position::new(row, col)
 }
 
 /// Takes and deletes the active selection, if there is one.
@@ -1120,6 +1442,251 @@ mod tests {
             InputOutcome::Edited
         );
         assert_eq!(field.content(), "one two");
+    }
+
+    fn undo(state: &mut TextInputState, field: &mut TextField) -> InputOutcome {
+        state.handle(field, Input::Undo, 80)
+    }
+
+    fn redo(state: &mut TextInputState, field: &mut TextField) -> InputOutcome {
+        state.handle(field, Input::Redo, 80)
+    }
+
+    #[test]
+    fn a_typing_run_undoes_and_redoes_as_one_chunk() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello");
+
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "");
+        assert_eq!(field.cursor(), Position::new(0, 0));
+        assert!(!state.can_undo());
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Ignored);
+
+        assert_eq!(redo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello");
+        assert_eq!(field.cursor(), Position::new(0, 5));
+    }
+
+    #[test]
+    fn a_delete_run_mixes_backspace_and_word_delete_into_one_chunk() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello world");
+
+        assert_eq!(
+            state.handle(&mut field, Input::DeleteWordBackward, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "hello ");
+        assert_eq!(
+            state.handle(&mut field, Input::Backspace, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "hello");
+        assert_eq!(state.undo_depth(), 2, "typing is one chunk, delete another");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello world");
+        assert_eq!(field.cursor(), Position::new(0, 11));
+    }
+
+    #[test]
+    fn movement_splits_delete_chunks() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "abc def");
+
+        assert_eq!(
+            state.handle(&mut field, Input::Backspace, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "abc de");
+        assert_eq!(
+            state.handle(&mut field, Input::Left, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "abc de");
+        assert_eq!(
+            state.handle(&mut field, Input::Backspace, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "abc e");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "abc de");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "abc def");
+    }
+
+    #[test]
+    fn an_insert_after_a_delete_is_a_new_chunk() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "abc");
+        let _ = state.handle(&mut field, Input::Backspace, 80);
+        let _ = state.handle(&mut field, Input::Backspace, 80);
+        assert_eq!(field.content(), "a");
+        type_text(&mut state, &mut field, 80, "x");
+        assert_eq!(field.content(), "ax");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "a");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "abc");
+    }
+
+    #[test]
+    fn paste_is_one_sealed_chunk() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "ab");
+        assert!(state.insert_str(&mut field, "XX"));
+        type_text(&mut state, &mut field, 80, "cd");
+        assert_eq!(field.content(), "abXXcd");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "abXX");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "ab");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "");
+    }
+
+    #[test]
+    fn typing_over_a_selection_restores_the_selection_on_undo() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello");
+        field.set_selection(Selection::new(Position::new(0, 0), Position::new(0, 5)));
+
+        assert_eq!(
+            state.handle(&mut field, Input::Char('X'), 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "X");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello");
+        assert_eq!(field.selected_text(), Some("hello".to_string()));
+
+        assert_eq!(redo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "X");
+        assert_eq!(field.selection(), None);
+    }
+
+    #[test]
+    fn clear_all_is_its_own_chunk() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello");
+        assert_eq!(
+            state.handle(&mut field, Input::ClearAll, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "");
+        type_text(&mut state, &mut field, 80, "x");
+        assert_eq!(field.content(), "x");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "");
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello");
+    }
+
+    #[test]
+    fn yank_is_one_chunk_and_keeps_the_kill_ring() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello world");
+        let _ = state.handle(&mut field, Input::DeleteWordBackward, 80);
+        assert_eq!(field.content(), "hello ");
+        assert_eq!(
+            state.handle(&mut field, Input::Yank, 80),
+            InputOutcome::Edited
+        );
+        assert_eq!(field.content(), "hello world");
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello ");
+        assert_eq!(state.kill.yank(), Some("world"));
+    }
+
+    #[test]
+    fn set_text_is_one_undoable_replace() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello");
+        assert!(state.set_text(&mut field, "world"));
+        assert_eq!(field.content(), "world");
+        assert_eq!(field.cursor(), Position::new(0, 5));
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "hello");
+        assert_eq!(redo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "world");
+    }
+
+    #[test]
+    fn submitting_clears_undo() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "hello");
+        assert_eq!(
+            state.handle(&mut field, Input::Enter, 80),
+            InputOutcome::Submit("hello".to_string())
+        );
+        assert!(!state.can_undo());
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Ignored);
+        assert_eq!(field.content(), "");
+    }
+
+    #[test]
+    fn history_recall_clears_undo() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        state.history.record("old");
+        type_text(&mut state, &mut field, 80, "new");
+        let _ = state.handle(&mut field, Input::Up, 80);
+        assert_eq!(
+            state.handle(&mut field, Input::Up, 80),
+            InputOutcome::HistoryBrowsing(true)
+        );
+        assert_eq!(field.content(), "old");
+        assert!(!state.can_undo());
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Ignored);
+        assert_eq!(field.content(), "old");
+    }
+
+    #[test]
+    fn multibyte_typing_round_trips_through_undo() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        type_text(&mut state, &mut field, 80, "héllo🙂");
+        assert_eq!(field.cursor(), Position::new(0, 6));
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "");
+        assert_eq!(redo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(field.content(), "héllo🙂");
+        assert_eq!(field.cursor(), Position::new(0, 6));
+    }
+
+    #[test]
+    fn undo_depth_is_capped() {
+        let mut field = field();
+        let mut state = TextInputState::new();
+        state.undo.max_chunks = 2;
+        type_text(&mut state, &mut field, 80, "a");
+        let _ = state.handle(&mut field, Input::Left, 80);
+        type_text(&mut state, &mut field, 80, "b");
+        let _ = state.handle(&mut field, Input::Left, 80);
+        type_text(&mut state, &mut field, 80, "c");
+        assert_eq!(state.undo_depth(), 2);
+
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Edited);
+        assert_eq!(undo(&mut state, &mut field), InputOutcome::Ignored);
     }
 
     #[test]
