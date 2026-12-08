@@ -65,6 +65,18 @@ pub struct TextFieldState {
     pub scroll_offset: u16,
 }
 
+/// A complete restorable edit state, including extmarks.
+///
+/// This is crate-private because [`crate::text_input::TextInputState`] owns the
+/// undo policy. The public [`TextFieldState`] snapshot intentionally omits
+/// extmarks; an undo restores them so an edit that moved or removed a mark is
+/// fully reversed.
+#[derive(Clone, Debug)]
+pub(crate) struct UndoSnapshot {
+    pub(crate) state: TextFieldState,
+    pub(crate) extmarks: ExtmarkSet,
+}
+
 /// A word-wrapping text input widget with dynamic height.
 ///
 /// Owns its state (text content, cursor position, selection, extmarks) and
@@ -234,6 +246,24 @@ impl TextField {
             selection: None,
             scroll_offset: 0,
         });
+    }
+
+    /// Captures the complete editable state for the composer's undo buffer.
+    pub(crate) fn undo_snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            state: self.state(),
+            extmarks: self.extmarks.clone(),
+        }
+    }
+
+    /// Restores a snapshot captured by [`Self::undo_snapshot`].
+    ///
+    /// Unlike [`Self::set_state`], this keeps the extmarks that belonged to the
+    /// restored buffer.
+    pub(crate) fn restore_undo_snapshot(&mut self, snapshot: UndoSnapshot) {
+        let extmarks = snapshot.extmarks;
+        self.set_state(snapshot.state);
+        self.extmarks = extmarks;
     }
 
     /// Whether the content wraps to more than one visual line at `width`
