@@ -24,6 +24,7 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 | `spinner` | Activity indicator |
 | `status_bar` | Bottom bar with model, latency and hints |
 | `streaming_text` | Character-by-character text reveal |
+| `tab_bar` | Wrapping three-line tab strip with accent bars |
 | `text_field` | Single-line input with cursor |
 | `todo_list` | Checklist with progress |
 | `truncated_block` | Height-capped block with overflow marker |

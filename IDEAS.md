@@ -23,11 +23,11 @@ Inspired by OpenCode's TUI and similar CLI tools (Claude Code, Warp, Zed termina
 - **QRCode** — module matrix with a local block/octant renderer
 - **EmbeddedTerminal** — vt100 screen widget with optional portable-pty sessions
 - **Three** — minimal offscreen wgpu renderer producing RGBA frames
+- **TabBar** — fat three-line tab strip with wrapping, accent bars and an active indicator
 
 ## Layout & Chrome
 
 - **SplitPane** — resizable vertical/horizontal split (drag border or %-based)
-- **TabBar** — switchable tab strip with labels, hotkeys, and active indicator
 - **Dialog / Modal** — centered overlay with title, body, and action buttons
 - **Toast / Notification** — timed popup anchored to a corner, auto-dismiss
 - **Breadcrumb** — path-style navigation trail (e.g. project > file > function)

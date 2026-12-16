@@ -15,6 +15,7 @@ pub mod scrollbar;
 pub mod spinner;
 pub mod status_bar;
 pub mod streaming_text;
+pub mod tab_bar;
 pub mod text_field;
 pub mod todo_list;
 pub mod truncated_block;
