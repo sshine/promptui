@@ -34,7 +34,9 @@ A TUI widget collection for [Ratatui][ratatui], modelled on the look and feel of
 Widgets share a `theme` for colors and an `input`/`focus` layer for key routing.
 The non-visual `text_input` module adds `TextInputState`, a reusable composer
 controller with input history, unsent draft browsing, a kill ring and grouped
-undo/redo.
+undo/redo. The `scroll` module adds `ScrollAccumulator` to fold mouse-wheel
+bursts into one signed delta for `ScrollBox::scroll_by`, so a fast wheel or
+trackpad does not trigger a redraw per SGR event.
 
 ## Workspace crates
 

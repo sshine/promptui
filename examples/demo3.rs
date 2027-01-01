@@ -23,7 +23,7 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ratatui::DefaultTerminal;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -36,6 +36,7 @@ use promptui_code::{
 };
 use promptui_core::animation::AnimationSystem;
 use promptui_core::input::{ClickKind, Input, MouseEvent as CoreMouseEvent};
+use promptui_core::scroll::{MAX_EVENTS_PER_BATCH, ScrollAccumulator, WheelDirection};
 use promptui_core::selection::Position;
 use promptui_core::theme::Theme;
 use promptui_core::widgets::padding::Padding;
@@ -351,6 +352,7 @@ struct App {
 
     tick_count: u64,
     last_click: Option<(Instant, u16, u16, u8)>,
+    scroll_accumulator: ScrollAccumulator,
     last_action: String,
     should_quit: bool,
 }
@@ -471,6 +473,7 @@ impl App {
             three_state,
             tick_count: 0,
             last_click: None,
+            scroll_accumulator: ScrollAccumulator::new(),
             last_action,
             should_quit: false,
         })
@@ -844,8 +847,38 @@ impl App {
                     );
                 }
             }
-            MouseEventKind::ScrollUp => self.scroll_active(true, 3),
-            MouseEventKind::ScrollDown => self.scroll_active(false, 3),
+            MouseEventKind::ScrollUp => self.scroll_accumulator.wheel(WheelDirection::Up),
+            MouseEventKind::ScrollDown => self.scroll_accumulator.wheel(WheelDirection::Down),
+            _ => {}
+        }
+    }
+
+    /// Apply the wheel delta gathered during one event batch.
+    fn apply_pending_scroll(&mut self) {
+        let rows = self.scroll_accumulator.take(u16::MAX);
+        if rows == 0 {
+            return;
+        }
+        let up = rows < 0;
+        let amount = rows.unsigned_abs().min(u32::from(u16::MAX)) as u16;
+        self.scroll_active(up, amount);
+    }
+
+    /// Route one terminal event, committing a pending wheel scroll before any
+    /// non-scroll event so a click sees the viewport it pointed at.
+    fn handle_terminal_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.apply_pending_scroll();
+                self.handle_key(key);
+            }
+            Event::Mouse(mouse) => {
+                if WheelDirection::from_mouse_kind(mouse.kind).is_none() {
+                    self.apply_pending_scroll();
+                }
+                self.handle_mouse(mouse);
+            }
+            Event::Resize(_, _) => self.apply_pending_scroll(),
             _ => {}
         }
     }
@@ -938,21 +971,24 @@ impl App {
                 }
             })?;
 
-            tokio::select! {
-                _ = ticker.tick() => {}
-                event = events.next() => {
-                    match event {
-                        Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                            self.handle_key(key);
-                        }
-                        Some(Ok(Event::Mouse(mouse))) => {
-                            self.handle_mouse(mouse);
-                        }
-                        Some(Ok(Event::Resize(_, _))) => {}
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) | None => break,
-                    }
+            let event = tokio::select! {
+                _ = ticker.tick() => None,
+                event = events.next() => match event {
+                    Some(Ok(event)) => Some(event),
+                    Some(Err(_)) | None => break,
+                },
+            };
+            if let Some(event) = event {
+                self.handle_terminal_event(event);
+                // Fold already-queued terminal events into one wheel scroll
+                // instead of redrawing once per SGR event.
+                for _ in 1..MAX_EVENTS_PER_BATCH {
+                    let Some(Some(Ok(event))) = events.next().now_or_never() else {
+                        break;
+                    };
+                    self.handle_terminal_event(event);
                 }
+                self.apply_pending_scroll();
             }
 
             if self.should_quit {

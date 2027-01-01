@@ -253,6 +253,24 @@ impl ScrollBox {
         self.scroll_down_with_cause(n, ScrollCause::User);
     }
 
+    /// Scroll by a signed number of rows in one state transition.
+    ///
+    /// Positive rows scroll down (toward newer content), matching
+    /// [`ScrollBox::scroll_down`]; negative rows scroll up (toward older
+    /// content). The position clamps to the content bounds and a no-op emits
+    /// no event. This is the companion to
+    /// [`ScrollAccumulator`](crate::scroll::ScrollAccumulator) for applying a
+    /// coalesced wheel burst once.
+    pub fn scroll_by(&mut self, rows: i32) {
+        if rows > 0 {
+            let amount = rows.min(i32::from(u16::MAX)) as u16;
+            self.scroll_down(amount);
+        } else if rows < 0 {
+            let amount = rows.unsigned_abs().min(u32::from(u16::MAX)) as u16;
+            self.scroll_up(amount);
+        }
+    }
+
     fn scroll_down_with_cause(&mut self, n: u16, cause: ScrollCause) {
         let before = self.snapshot();
         let max = self.max_offset();
@@ -514,6 +532,39 @@ mod tests {
         sb.scroll_down(1000);
         assert_eq!(sb.position(), 80);
         assert_eq!(sb.offset(), 0);
+    }
+
+    #[test]
+    fn scroll_by_moves_in_both_directions() {
+        let mut sb = laid_out(100, 20);
+        sb.scroll_by(-15);
+        assert_eq!(sb.position(), 65);
+        assert!(!sb.is_following());
+
+        sb.scroll_by(15);
+        assert_eq!(sb.position(), 80);
+        assert!(sb.is_following());
+    }
+
+    #[test]
+    fn scroll_by_clamps_extreme_deltas() {
+        let mut sb = laid_out(100, 20);
+        sb.scroll_by(i32::MIN);
+        assert_eq!(sb.position(), 0);
+        assert!(!sb.is_following());
+
+        sb.scroll_by(i32::MAX);
+        assert_eq!(sb.position(), 80);
+        assert!(sb.is_following());
+    }
+
+    #[test]
+    fn scroll_by_zero_is_a_no_op() {
+        let mut sb = laid_out(100, 20);
+        let events = event_log(&mut sb);
+        sb.scroll_by(0);
+        assert_eq!(sb.position(), 80);
+        assert!(events.borrow().is_empty());
     }
 
     #[test]

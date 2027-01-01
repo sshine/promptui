@@ -2,10 +2,10 @@ use std::io;
 
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use rand::RngExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Constraint, Layout};
@@ -15,6 +15,7 @@ use ratatui::widgets::Widget;
 use tokio::sync::mpsc;
 
 use promptui_core::input::Input;
+use promptui_core::scroll::{MAX_EVENTS_PER_BATCH, ScrollAccumulator, WheelDirection};
 use promptui_core::theme::Theme;
 use promptui_core::widgets::message_list::{ContentBlock, Message, MessageList, Role};
 use promptui_core::widgets::notice::{Notice, NoticeLevel};
@@ -28,6 +29,8 @@ use promptui_core::widgets::text_field::{TextField, TextFieldAction};
 /// Application events.
 enum AppEvent {
     Terminal(Event),
+    /// A coalesced mouse-wheel burst, positive meaning scroll down.
+    Scroll(i32),
     Tick,
     /// Start streaming a reply after the thinking delay.
     StreamStart(String),
@@ -69,8 +72,27 @@ impl EventHandler {
                             break;
                         }
                     }
-                    Some(Ok(evt)) = reader.next() => {
-                        if tx2.send(AppEvent::Terminal(evt)).is_err() {
+                    Some(Ok(event)) = reader.next() => {
+                        let mut scroll = ScrollAccumulator::new();
+                        let mut ok = forward_terminal_event(&tx2, event, &mut scroll);
+                        // Drain already-queued terminal events so a wheel flood
+                        // costs one scroll instead of one redraw per SGR event.
+                        if ok {
+                            for _ in 1..MAX_EVENTS_PER_BATCH {
+                                let Some(Some(Ok(event))) = reader.next().now_or_never() else {
+                                    break;
+                                };
+                                if !forward_terminal_event(&tx2, event, &mut scroll) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let rows = scroll.take(u16::MAX);
+                        if ok && rows != 0 && tx2.send(AppEvent::Scroll(rows)).is_err() {
+                            ok = false;
+                        }
+                        if !ok {
                             break;
                         }
                     }
@@ -88,6 +110,26 @@ impl EventHandler {
     async fn next(&mut self) -> Option<AppEvent> {
         self.rx.recv().await
     }
+}
+
+/// Forward one terminal event, folding wheel notches into `scroll` and
+/// flushing the pending delta before any non-scroll event.
+fn forward_terminal_event(
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    event: Event,
+    scroll: &mut ScrollAccumulator,
+) -> bool {
+    if let Event::Mouse(mouse) = &event
+        && let Some(direction) = WheelDirection::from_mouse_kind(mouse.kind)
+    {
+        scroll.wheel(direction);
+        return true;
+    }
+    let rows = scroll.take(u16::MAX);
+    if rows != 0 && tx.send(AppEvent::Scroll(rows)).is_err() {
+        return false;
+    }
+    tx.send(AppEvent::Terminal(event)).is_ok()
 }
 
 struct App {
@@ -414,11 +456,11 @@ impl App {
                     self.message_list.push(Message::plain(Role::System, output));
                     self.scroll_box.scroll_to_bottom();
                 }
-                Some(AppEvent::Terminal(Event::Mouse(mouse))) => match mouse.kind {
-                    MouseEventKind::ScrollUp => self.scroll_box.scroll_up(3),
-                    MouseEventKind::ScrollDown => self.scroll_box.scroll_down(3),
-                    _ => {}
-                },
+                Some(AppEvent::Scroll(rows)) => {
+                    let max_rows = self.scroll_box.viewport_height().saturating_mul(2).max(1);
+                    let rows = rows.clamp(-i32::from(max_rows), i32::from(max_rows));
+                    self.scroll_box.scroll_by(rows);
+                }
                 Some(AppEvent::Terminal(Event::Resize(_, _))) => {}
                 Some(AppEvent::Tick) | Some(AppEvent::Terminal(_)) => {}
                 None => break,
